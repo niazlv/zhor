@@ -47,6 +47,7 @@ fn usage() -> ! {
          \n  zhord compare [rest | action МС] [--uid N]   сравнение покоя до/после\
          \n  zhord query '<json>'\
          \n  zhord oneshot [секунд]      замер без демона\
+         \n  zhord ws                    чьи таймеры и события epoll будят телефон (подписи, как у демона)\
          \n  zhord parse usage|checkin|suspend ФАЙЛ   (отладка разборщиков)\
          \n  zhord history-check [ФАЙЛ]  разбор истории Android (вывод batterystats -c)",
         server::VERSION
@@ -399,6 +400,19 @@ fn main() {
             let _ = n;
         }
         "oneshot" => oneshot(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5)),
+        "ws" => {
+            // (0.8.4) те же подписи, что ставит демон: перечисление и сверка по эху сна
+            let w = sysfs::WakeupSources::new();
+            let rd = |p: &str, f: &str| util::read_u64(format!("{p}/{f}")).unwrap_or(0);
+            for (p, key) in w.labels() {
+                if !key.starts_with('[') {
+                    continue;
+                }
+                let id = p.rsplit('/').next().unwrap_or(p);
+                println!("{id:<11} будил {:>7}  активаций {:>8}  {key}", rd(p, "wakeup_count"), rd(p, "active_count"));
+            }
+            println!("удачных засыпаний с загрузки: {}", util::read_u64("/sys/power/suspend_stats/success").unwrap_or(0));
+        }
         "parse" => {
             let (Some(kind), Some(file)) = (args.get(2), args.get(3)) else { usage() };
             let text = String::from_utf8_lossy(&std::fs::read(file).expect("файл")).into_owned();

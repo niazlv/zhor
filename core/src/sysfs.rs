@@ -253,6 +253,11 @@ impl WakeupSources {
         }
     }
 
+    /// (0.8.4) Источники и их подписи: (путь /sys/class/wakeup/wakeupN, подпись) — для `zhord ws`.
+    pub fn labels(&self) -> &[(String, String)] {
+        &self.dirs
+    }
+
     /// Дельты счётчиков с прошлого вызова (первый вызов — база, пусто).
     pub fn sample(&mut self, mono_ms: u64) -> Vec<(String, WsCounters)> {
         if mono_ms.saturating_sub(self.last_enum_ms) > 600_000 {
