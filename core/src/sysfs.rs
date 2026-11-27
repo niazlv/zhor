@@ -173,6 +173,8 @@ pub struct WsCounters {
 
 pub struct WakeupSources {
     dirs: Vec<(String, String)>,
+    /// (0.8.4) по пути источника, а не по подписи: подпись может смениться после сверки, и дельта
+    /// посчиталась бы от чужих счётчиков
     prev: HashMap<String, WsCounters>,
     last_enum_ms: u64,
     /// Подписи источников epoll («[timerfd] system_server · смена часов») по номеру wakeupN.
@@ -180,6 +182,8 @@ pub struct WakeupSources {
     /// Номера источников epoll, для которых сняты `owners`: пока набор тот же, /proc не сканируем.
     owners_ids: Vec<u64>,
     owners_tries: u8,
+    /// (0.8.4) порядок блоков процессов сверен по таймеру смены часов (или сверять нечего)
+    owners_verified: bool,
 }
 
 impl WakeupSources {
@@ -191,6 +195,7 @@ impl WakeupSources {
             owners: HashMap::new(),
             owners_ids: Vec::new(),
             owners_tries: 0,
+            owners_verified: false,
         };
         w.enumerate(0);
         w
@@ -218,9 +223,24 @@ impl WakeupSources {
         let ids: Vec<u64> = epoll.iter().map(|x| x.0).collect();
         // счёт не сошёлся (демон как раз перезапускался) — ещё пара попыток на следующих перечислениях
         let incomplete = self.owners.len() < self.owners_ids.len() && self.owners_tries < 3;
-        if ids != self.owners_ids || incomplete {
+        // (0.8.4) после загрузки засыпаний мало и сверять порядок не по чему — повторяем, когда наберутся
+        let resumes = util::read_u64("/sys/power/suspend_stats/success").unwrap_or(0);
+        let unverified = !self.owners_verified && resumes >= ECHO_MIN_RESUMES;
+        if ids != self.owners_ids || incomplete || unverified {
             self.owners_tries = if ids != self.owners_ids { 1 } else { self.owners_tries + 1 };
-            self.owners = if ids.is_empty() { HashMap::new() } else { match_owners(&epoll, &scan_epoll_wakeups()) };
+            if ids.is_empty() {
+                self.owners = HashMap::new();
+                self.owners_verified = true;
+            } else {
+                let wakes: HashMap<u64, u64> = v
+                    .iter()
+                    .filter(|x| is_epoll_ws(&x.2))
+                    .map(|x| (x.0, util::read_u64(format!("{}/wakeup_count", x.1)).unwrap_or(0)))
+                    .collect();
+                let (owners, verified) = match_owners(&epoll, &scan_epoll_wakeups(), &wakes, resumes);
+                self.owners = owners;
+                self.owners_verified = verified;
+            }
             self.owners_ids = ids;
         }
         let mut seen: HashMap<String, u32> = HashMap::new();
@@ -248,7 +268,7 @@ impl WakeupSources {
                 total_ms: rd("total_time_ms"),
                 prevent_ms: rd("prevent_suspend_time_ms"),
             };
-            if let Some(o) = self.prev.get(key) {
+            if let Some(o) = self.prev.get(p) {
                 let d = WsCounters {
                     active_count: c.active_count.saturating_sub(o.active_count),
                     wakeup_count: c.wakeup_count.saturating_sub(o.wakeup_count),
@@ -259,7 +279,7 @@ impl WakeupSources {
                     out.push((key.clone(), d));
                 }
             }
-            self.prev.insert(key.clone(), c);
+            self.prev.insert(p.clone(), c);
         }
         if first {
             out.clear();
@@ -278,6 +298,13 @@ impl WakeupSources {
 // по номеру — только если их ровно столько же; иначе подпись не ставим, остаётся «#N».
 // Проверено на Xiaomi 15 Ultra: 9 «[timerfd]» = 6 таймеров AlarmManager (system_server) +
 // 2 audioserver + 1 HAL; у таймера смены часов wakeup_count совпал с числом засыпаний.
+//
+// (0.8.4) Порядок старта процессов — не порядок регистрации: в одной загрузке audioserver стартовал
+// на 2 с позже system_server, но завёл таймеры раньше AlarmManager, и подписи съехали на два
+// («audioserver · будит» на деле была смена часов). Внутри процесса порядок fd надёжен, а порядок
+// самих процессов сверяем с поведением: таймер смены часов ядро отмечает на каждом выходе из сна,
+// поэтому его wakeup_count ≈ числу удачных засыпаний. Из перестановок блоков процессов берём ту,
+// где он попал на такой источник; пока засыпаний мало — порядок старта, и сверка позже.
 
 const EPOLLWAKEUP: u32 = 1 << 29;
 const TFD_TIMER_CANCEL_ON_SET: u32 = 2;
@@ -295,7 +322,16 @@ struct EpWake {
     fd: u32,
     name: String,
     label: String,
+    /// таймер смены часов (CANCEL_ON_SET): ядро отмечает его на каждом выходе из сна
+    echo: bool,
 }
+
+/// Столько удачных засыпаний с загрузки — уже есть по чему сверить таймер смены часов.
+const ECHO_MIN_RESUMES: u64 = 100;
+/// Его wakeup_count отличается от числа засыпаний не больше чем на эту долю.
+const ECHO_TOLERANCE: f64 = 0.2;
+/// Больше блоков процессов не переставляем (6! = 720 вариантов).
+const MAX_BLOCKS: usize = 6;
 
 /// Строки «tfd: N events: X …» из fdinfo epoll → (fd, маска событий).
 fn parse_epoll_fdinfo(info: &str) -> Vec<(u32, u32)> {
@@ -383,13 +419,14 @@ fn scan_epoll_wakeups() -> Vec<EpWake> {
                 let target = target.to_string_lossy();
                 let Some(name) = target.strip_prefix("anon_inode:") else { continue };
                 let (start, who) = owner.get_or_insert_with(|| proc_owner(pid)).clone();
-                let label = if name == "[timerfd]" {
+                let (label, echo) = if name == "[timerfd]" {
                     let info = util::read_str(format!("/proc/{pid}/fdinfo/{tfd}")).unwrap_or_default();
-                    format!("{name} {who} · {}", timer_what(&who, &info))
+                    let what = timer_what(&who, &info);
+                    (format!("{name} {who} · {what}"), what == "смена часов")
                 } else {
-                    format!("{name} {who}")
+                    (format!("{name} {who}"), false)
                 };
-                out.push(EpWake { start, pid, fd: tfd, name: name.to_string(), label });
+                out.push(EpWake { start, pid, fd: tfd, name: name.to_string(), label, echo });
             }
             seen.push(items);
         }
@@ -397,9 +434,12 @@ fn scan_epoll_wakeups() -> Vec<EpWake> {
     out
 }
 
-/// Подписи источникам epoll: `ws` — (номер wakeupN, имя) по возрастанию номера.
-fn match_owners(ws: &[(u64, &str)], items: &[EpWake]) -> HashMap<u64, String> {
+/// Подписи источникам epoll: `ws` — (номер wakeupN, имя) по возрастанию номера; `wakes` — их
+/// wakeup_count, `resumes` — удачных засыпаний с загрузки. → (подписи, сверены ли по эху сна).
+/// Не сверены — когда засыпаний ещё мало: тогда порядок старта процессов, и сверку стоит повторить.
+fn match_owners(ws: &[(u64, &str)], items: &[EpWake], wakes: &HashMap<u64, u64>, resumes: u64) -> (HashMap<u64, String>, bool) {
     let mut out = HashMap::new();
+    let mut verified = true;
     let mut names: Vec<&str> = ws.iter().map(|x| x.1).collect();
     names.sort_unstable();
     names.dedup();
@@ -410,10 +450,79 @@ fn match_owners(ws: &[(u64, &str)], items: &[EpWake]) -> HashMap<u64, String> {
             continue; // счёт не сошёлся — порядок ничего не доказывает
         }
         it.sort_by_key(|x| (x.start, x.pid, x.fd));
-        for (id, w) in ids.iter().zip(it) {
+        // блоки процессов в порядке старта; внутри блока — по fd
+        let mut blocks: Vec<Vec<&EpWake>> = Vec::new();
+        for w in it {
+            match blocks.last_mut() {
+                Some(b) if b[0].pid == w.pid => b.push(w),
+                _ => blocks.push(vec![w]),
+            }
+        }
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        let has_echo = blocks.iter().flatten().any(|w| w.echo);
+        if has_echo && blocks.len() > 1 {
+            if resumes < ECHO_MIN_RESUMES {
+                verified = false;
+            } else if blocks.len() <= MAX_BLOCKS {
+                order = best_order(&ids, &blocks, wakes, resumes);
+            }
+        }
+        let flat = order.iter().flat_map(|&b| blocks[b].iter());
+        for (id, w) in ids.iter().zip(flat) {
             out.insert(*id, w.label.clone());
         }
     }
+    (out, verified)
+}
+
+/// Порядок блоков процессов, при котором таймеры смены часов попадают на источники с wakeup_count ≈
+/// числу засыпаний. При равенстве остаётся более ранний вариант — первым идёт порядок старта.
+fn best_order(ids: &[u64], blocks: &[Vec<&EpWake>], wakes: &HashMap<u64, u64>, resumes: u64) -> Vec<usize> {
+    let score = |order: &[usize]| -> (usize, u64) {
+        let (mut hit, mut off) = (0, 0u64);
+        for (id, w) in ids.iter().zip(order.iter().flat_map(|&b| blocks[b].iter())) {
+            if w.echo {
+                let k = wakes.get(id).copied().unwrap_or(0);
+                let d = k.abs_diff(resumes);
+                if (d as f64) <= resumes as f64 * ECHO_TOLERANCE {
+                    hit += 1;
+                }
+                off += d;
+            }
+        }
+        (hit, off)
+    };
+    let mut best: Vec<usize> = (0..blocks.len()).collect();
+    let mut best_s = score(&best);
+    for p in permutations(blocks.len()) {
+        let s = score(&p);
+        if s.0 > best_s.0 || (s.0 == best_s.0 && s.0 > 0 && s.1 < best_s.1) {
+            best = p;
+            best_s = s;
+        }
+    }
+    best
+}
+
+/// Все перестановки 0..n, первой — тождественная.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    fn go(cur: &mut Vec<usize>, used: &mut Vec<bool>, out: &mut Vec<Vec<usize>>) {
+        if cur.len() == used.len() {
+            out.push(cur.clone());
+            return;
+        }
+        for i in 0..used.len() {
+            if !used[i] {
+                used[i] = true;
+                cur.push(i);
+                go(cur, used, out);
+                cur.pop();
+                used[i] = false;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(&mut Vec::with_capacity(n), &mut vec![false; n], &mut out);
     out
 }
 
@@ -514,7 +623,7 @@ tfd:       40 events:       19 data:                9  pos:0 ino:804 sdev:e\n";
     }
 
     fn w(start: u64, pid: u32, fd: u32, label: &str) -> EpWake {
-        EpWake { start, pid, fd, name: "[timerfd]".into(), label: label.into() }
+        EpWake { start, pid, fd, name: "[timerfd]".into(), label: label.into(), echo: label.contains("смена часов") }
     }
 
     #[test]
@@ -522,12 +631,56 @@ tfd:       40 events:       19 data:                9  pos:0 ino:804 sdev:e\n";
         let ws = [(76, "[timerfd]"), (81, "[timerfd]"), (100, "[timerfd]"), (101, "[eventfd]")];
         // порядок записей не важен: сортируются по (старт, pid, fd)
         let items = [w(6670, 3827, 312, "C"), w(6447, 2408, 7, "A"), w(6670, 3827, 307, "B")];
-        let m = match_owners(&ws, &items);
+        let (m, ok) = match_owners(&ws, &items, &HashMap::new(), 0);
+        assert!(ok, "таймера смены часов нет — сверять нечего");
         assert_eq!(m.get(&76).map(String::as_str), Some("A"));
         assert_eq!(m.get(&81).map(String::as_str), Some("B"));
         assert_eq!(m.get(&100).map(String::as_str), Some("C"));
         assert!(!m.contains_key(&101), "[eventfd] без записей — без подписи");
         // одной записи не хватает — подписей нет совсем, а не со сдвигом
-        assert!(match_owners(&ws, &items[..2]).is_empty());
+        assert!(match_owners(&ws, &items[..2], &HashMap::new(), 0).0.is_empty());
+    }
+
+    /// Загрузка 27.11: HAL, потом system_server (6 таймеров AlarmManager), потом audioserver (2) по
+    /// старту — а зарегистрировал audioserver раньше AlarmManager.
+    fn boot_1127() -> ([(u64, &'static str); 9], Vec<EpWake>) {
+        let ws = [76, 93, 94, 101, 102, 103, 104, 105, 106].map(|i| (i, "[timerfd]"));
+        let mut items = vec![w(5757, 2255, 7, "HAL")];
+        for (fd, l) in [(304, "s1"), (305, "s2"), (306, "s3"), (307, "s4"), (308, "s5"), (309, "смена часов")] {
+            items.push(w(6076, 3848, fd, l));
+        }
+        items.push(w(6311, 4534, 8, "a1"));
+        items.push(w(6311, 4534, 9, "a2"));
+        (ws, items)
+    }
+
+    #[test]
+    fn owners_follow_clock_change_echo() {
+        let (ws, items) = boot_1127();
+        // эхо выходов из сна — у последнего источника
+        let wakes: HashMap<u64, u64> = [(104, 77), (106, 9412)].into_iter().collect();
+        let (m, ok) = match_owners(&ws, &items, &wakes, 9496);
+        assert!(ok);
+        let at = |i: u64| m.get(&i).map(String::as_str).unwrap_or("");
+        assert_eq!((at(76), at(93), at(94)), ("HAL", "a1", "a2"));
+        assert_eq!((at(101), at(104), at(106)), ("s1", "s4", "смена часов"));
+        // эхо там, куда его ставит порядок старта (обычная загрузка), — ничего не переставляем
+        let (ws, mut items) = boot_1127();
+        items.retain(|x| x.pid != 2255);
+        let ws: Vec<(u64, &str)> = ws[1..].to_vec();
+        let wakes: HashMap<u64, u64> = [(104, 9400), (106, 3)].into_iter().collect();
+        let (m, ok) = match_owners(&ws, &items, &wakes, 9496);
+        assert!(ok);
+        assert_eq!(m.get(&104).map(String::as_str), Some("смена часов"));
+        assert_eq!(m.get(&106).map(String::as_str), Some("a2"));
+    }
+
+    #[test]
+    fn owners_wait_for_enough_resumes() {
+        let (ws, items) = boot_1127();
+        // сразу после загрузки засыпаний мало: порядок старта, но «не сверено» — сверка позже
+        let (m, ok) = match_owners(&ws, &items, &[(106, 3)].into_iter().collect(), 3);
+        assert!(!ok);
+        assert_eq!(m.get(&106).map(String::as_str), Some("a2"));
     }
 }
