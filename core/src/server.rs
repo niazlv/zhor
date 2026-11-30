@@ -521,12 +521,17 @@ fn handle(conn: UnixStream, d: Arc<Mutex<Daemon>>, dir: PathBuf) {
                         SNAP_RUNNING.store(false, Ordering::SeqCst);
                     }
                 }
-                if !req.q.fresh && !SNAP_RUNNING.swap(true, Ordering::SeqCst) {
+                let mut q = req.q.clone();
+                if req.cmd == "report_text" && q.history.is_none() {
+                    q.history = Some(true); // текст для CLI показывает историю и по range
+                }
+                // дочитывать историю Android (dumpsys ~1–3 с) — только если она пойдёт в отчёт
+                if !q.fresh && q.wants_history() && !SNAP_RUNNING.swap(true, Ordering::SeqCst) {
                     refresh_history(&d, &dir);
                     SNAP_RUNNING.store(false, Ordering::SeqCst);
                 }
                 let g = d.lock().unwrap();
-                let rep = report::build(&g, &req.q, None);
+                let rep = report::build(&g, &q, None);
                 if req.cmd == "report_text" {
                     report::render_text(&rep)
                 } else {

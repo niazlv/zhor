@@ -163,6 +163,191 @@ impl OpenBucket {
     }
 }
 
+/// Окно «сжатых» корзин: длинные отчёты (больше [`COARSE_FROM_MS`]) по закрытым дням читают
+/// склейку соседних минутных корзин одного состояния в куски до 15 мин — в разы меньше разбора.
+pub const COARSE_MS: i64 = 15 * 60_000;
+pub const COARSE_FROM_MS: i64 = 30 * 3_600_000;
+
+/// Склейка корзин одного состояния (экран, зарядка, счётчик) подряд, без разрывов, в пределах
+/// окна [`COARSE_MS`] по настенным часам. Суммы те же, что у исходных корзин.
+pub fn coarsen(src: Vec<Bucket>) -> Vec<Bucket> {
+    #[derive(Default)]
+    struct Acc {
+        b: Bucket,
+        procs: HashMap<(u32, String, Option<u32>), (ProcRec, HashMap<String, ThrRec>)>,
+        ws: HashMap<String, WsRec>,
+        rr: HashMap<String, u64>,
+        net: HashMap<u32, NetRec>,
+        bright_w: f64,
+        on_ms: f64,
+        gpu_w: f64,
+        mv_w: f64,
+        temp_w: f64,
+    }
+    fn add(a: &mut Acc, x: Bucket) {
+        let first = a.b.ticks == 0 && a.b.span == 0;
+        let b = &mut a.b;
+        if first {
+            b.t0 = x.t0;
+            b.lvl0 = x.lvl0;
+            b.scr = x.scr;
+            b.plug = x.plug;
+            b.cc_ok = x.cc_ok;
+        }
+        b.t1 = x.t1;
+        b.lvl1 = x.lvl1;
+        b.span += x.span;
+        b.awake += x.awake;
+        b.susp += x.susp;
+        b.cc_uah += x.cc_uah;
+        b.cur_mas += x.cur_mas;
+        b.cpu_mas += x.cpu_mas;
+        b.base_mas += x.base_mas;
+        b.scr_mas += x.scr_mas;
+        b.sok += x.sok;
+        b.sfail += x.sfail;
+        b.ticks += x.ticks;
+        if x.scr {
+            a.bright_w += x.bright * x.span as f64;
+            a.on_ms += x.span as f64;
+        }
+        a.gpu_w += x.gpu * x.awake as f64;
+        a.mv_w += x.mv * x.ticks as f64;
+        a.temp_w += x.temp * x.ticks as f64;
+        b.temp = x.temp;
+        if b.freq.len() < x.freq.len() {
+            b.freq.resize(x.freq.len(), Vec::new());
+        }
+        for (dst, v) in b.freq.iter_mut().zip(x.freq) {
+            if dst.len() < v.len() {
+                dst.resize(v.len(), 0);
+            }
+            for (d, t) in dst.iter_mut().zip(v) {
+                *d += t;
+            }
+        }
+        for p in x.procs {
+            let e = a.procs.entry((p.uid, p.n.clone(), p.h)).or_insert_with(|| {
+                (ProcRec { uid: p.uid, n: p.n.clone(), k: p.k, h: p.h, ..Default::default() }, HashMap::new())
+            });
+            e.0.t += p.t;
+            e.0.e += p.e;
+            e.0.st += p.st;
+            for t in p.th {
+                let r = e.1.entry(t.n.clone()).or_insert_with(|| ThrRec { n: t.n, t: 0, e: 0.0 });
+                r.t += t.t;
+                r.e += t.e;
+            }
+        }
+        for w in x.ws {
+            let r = a.ws.entry(w.n.clone()).or_insert_with(|| WsRec { n: w.n.clone(), ..Default::default() });
+            r.ac += w.ac;
+            r.wk += w.wk;
+            r.ms += w.ms;
+            r.pv += w.pv;
+        }
+        for (n, c) in x.rr {
+            *a.rr.entry(n).or_default() += c;
+        }
+        for r in x.net {
+            let d = a.net.entry(r.u).or_insert_with(|| NetRec { u: r.u, ..Default::default() });
+            d.rp += r.rp;
+            d.rb += r.rb;
+            d.tp += r.tp;
+            d.tb += r.tb;
+        }
+    }
+    fn finish(a: Acc) -> Bucket {
+        let mut b = a.b;
+        b.procs = a
+            .procs
+            .into_values()
+            .map(|(mut p, th)| {
+                p.th = th.into_values().collect();
+                p
+            })
+            .collect();
+        b.ws = a.ws.into_values().collect();
+        b.ws.sort_by(|x, y| y.ms.cmp(&x.ms));
+        b.rr = a.rr.into_iter().collect();
+        b.rr.sort();
+        b.net = a.net.into_values().collect();
+        b.net.sort_by_key(|r| r.u);
+        b.bright = if a.on_ms > 0.0 { a.bright_w / a.on_ms } else { 0.0 };
+        b.gpu = if b.awake > 0 { a.gpu_w / b.awake as f64 } else { 0.0 };
+        if b.ticks > 0 {
+            b.mv = a.mv_w / b.ticks as f64;
+            b.temp = a.temp_w / b.ticks as f64;
+        }
+        b.compact();
+        b
+    }
+    let mut out = Vec::new();
+    let mut cur: Option<Acc> = None;
+    for x in src {
+        let same = cur.as_ref().is_some_and(|a| {
+            a.b.scr == x.scr
+                && a.b.plug == x.plug
+                && a.b.cc_ok == x.cc_ok
+                && (x.t0 - a.b.t1).abs() <= 5_000
+                && a.b.t0.div_euclid(COARSE_MS) == x.t0.div_euclid(COARSE_MS)
+        });
+        if !same {
+            if let Some(a) = cur.take() {
+                out.push(finish(a));
+            }
+            cur = Some(Acc::default());
+        }
+        add(cur.as_mut().unwrap(), x);
+    }
+    if let Some(a) = cur.take() {
+        out.push(finish(a));
+    }
+    out
+}
+
+fn read_buckets(f: &std::path::Path) -> Vec<Bucket> {
+    let Ok(fh) = File::open(f) else { return Vec::new() };
+    let mut v: Vec<Bucket> =
+        BufReader::new(fh).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Bucket>(&l).ok()).collect();
+    v.sort_by_key(|b| b.t0);
+    v
+}
+
+/// Сжатые корзины закрытого дня: из кэша buckets/coarse/ДАТА.jsonl, если он не старше минутного
+/// файла, иначе собрать заново и записать (через .tmp + rename — безопасно при гонке двух сборщиков).
+fn coarse_day(fine: &std::path::Path) -> Vec<Bucket> {
+    let (Some(dir), Some(name)) = (fine.parent(), fine.file_name()) else { return Vec::new() };
+    let cdir = dir.join("coarse");
+    let cpath = cdir.join(name);
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(c), Some(f)) = (mtime(&cpath), mtime(fine)) {
+        if c >= f {
+            return read_buckets(&cpath);
+        }
+    }
+    let v = coarsen(read_buckets(fine));
+    let _ = std::fs::create_dir_all(&cdir);
+    let tmp = cdir.join(format!("{}.{}.tmp", name.to_string_lossy(), std::process::id() as u64 * 1000 + crate::util::mono_ms() % 1000));
+    let mut text = String::new();
+    for b in &v {
+        if let Ok(s) = serde_json::to_string(b) {
+            text.push_str(&s);
+            text.push('\n');
+        }
+    }
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &cpath).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    v
+}
+
+/// Начало текущих местных суток, мс.
+fn today_start(now: i64) -> i64 {
+    let off = local_offset_ms(now);
+    (now + off).div_euclid(86_400_000) * 86_400_000 - off
+}
+
 pub struct Store {
     pub dir: PathBuf,
     pub mem: VecDeque<Bucket>,
@@ -208,7 +393,30 @@ impl Store {
         let mut s = Store { dir, mem: VecDeque::new(), keep_mem_ms: 3 * 86_400_000, keep_disk_days: 10, last_day: String::new() };
         s.load_recent();
         s.prune_disk();
+        s.spawn_coarsen();
         s
+    }
+
+    /// Заранее, в фоне и с низким приоритетом, сжать закрытые дни, у которых нет свежего кэша, —
+    /// чтобы первый длинный отчёт после полуночи или обновления не платил за это сам.
+    pub fn spawn_coarsen(&self) {
+        let today = day_of(crate::util::real_ms());
+        let todo: Vec<PathBuf> = self
+            .files()
+            .into_iter()
+            .filter(|f| f.file_stem().map(|s| *s.to_string_lossy() < *today.as_str()).unwrap_or(false))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            }
+            for f in todo {
+                coarse_day(&f);
+            }
+        });
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -247,6 +455,23 @@ impl Store {
             let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if name < cut {
                 let _ = std::fs::remove_file(f);
+            }
+        }
+        self.prune_coarse();
+    }
+
+    /// Кэш сжатых дней без минутного файла (удалён очисткой) — убрать; брошенные .tmp — тоже.
+    fn prune_coarse(&self) {
+        let cdir = self.dir.join("buckets").join("coarse");
+        let Ok(rd) = std::fs::read_dir(&cdir) else { return };
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let orphan = !name.ends_with(".jsonl") || !self.dir.join("buckets").join(&name).exists();
+            let old_tmp = name.ends_with(".tmp")
+                && e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 3600).unwrap_or(true);
+            if (name.ends_with(".jsonl") && orphan) || old_tmp {
+                let _ = std::fs::remove_file(p);
             }
         }
     }
@@ -298,6 +523,28 @@ impl Store {
         out
     }
 
+    /// Как [`range`], но закрытые дни — сжатыми корзинами (см. [`coarsen`]); сегодня — из памяти,
+    /// минутными. Для длинных отчётов: те же суммы, лента не мельче 15 мин.
+    pub fn range_coarse(&self, from: i64, to: i64) -> Vec<Bucket> {
+        let ts = today_start(crate::util::real_ms());
+        let (fd, td) = (day_of(from), day_of(to.min(ts - 1)));
+        let mut out = Vec::new();
+        if from < ts {
+            for f in self.files() {
+                let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                if name < fd || name > td {
+                    continue;
+                }
+                out.extend(coarse_day(&f).into_iter().filter(|b| b.t1 > from && b.t0 < to && b.t0 < ts));
+            }
+        }
+        if to > ts {
+            out.extend(self.range(from.max(ts), to).into_iter().filter(|b| b.t0 >= ts));
+        }
+        out.sort_by_key(|b| b.t0);
+        out
+    }
+
     /// Удалить записи: все (None) или раньше `before`. → (удалено файлов, освобождено байт)
     pub fn prune(&mut self, before: Option<i64>) -> (u64, u64) {
         let (mut n, mut freed) = (0u64, 0u64);
@@ -342,6 +589,7 @@ impl Store {
             None => self.mem.clear(),
             Some(b) => self.mem.retain(|x| x.t1 >= b),
         }
+        self.prune_coarse();
         (n, freed)
     }
 
@@ -366,5 +614,101 @@ mod tests {
     fn dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(1_795_384_601_413 / 86_400_000), (2026, 11, 22));
+    }
+}
+
+#[cfg(test)]
+mod coarse_tests {
+    use super::*;
+
+    fn sums(v: &[Bucket]) -> (u64, i64, f64, f64, u64, u64, f64, f64, u64, i64) {
+        let mut s = (0u64, 0i64, 0f64, 0f64, 0u64, 0u64, 0f64, 0f64, 0u64, 0i64);
+        for b in v {
+            s.0 += b.span;
+            s.1 += b.cc_uah;
+            s.2 += b.cpu_mas + b.base_mas + b.scr_mas;
+            s.3 += b.procs.iter().map(|p| p.e).sum::<f64>();
+            s.4 += b.ws.iter().map(|w| w.wk).sum::<u64>();
+            s.5 += b.freq.iter().flatten().sum::<u64>();
+            s.6 += b.procs.iter().flat_map(|p| &p.th).map(|t| t.e).sum::<f64>();
+            s.7 += b.cur_mas;
+            s.8 += b.sok;
+            s.9 += b.lvl0 as i64 - b.lvl1 as i64;
+        }
+        s
+    }
+
+    fn bucket(t0: i64, scr: bool, cc: i64, procs: &[(&str, f64)]) -> Bucket {
+        Bucket {
+            t0,
+            t1: t0 + 60_000,
+            span: 60_000,
+            awake: 60_000,
+            scr,
+            cc_ok: true,
+            cc_uah: cc,
+            ticks: 12,
+            lvl0: 50,
+            lvl1: 50,
+            freq: vec![vec![1, 2], vec![3]],
+            procs: procs
+                .iter()
+                .map(|(n, e)| ProcRec { uid: 1, n: n.to_string(), t: 10, e: *e, th: vec![ThrRec { n: "a".into(), t: 10, e: *e }], ..Default::default() })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn coarsen_keeps_sums_and_splits_states() {
+        let t = 1_795_809_600_000; // кратно 15 мин
+        let mut v: Vec<Bucket> = (0..20).map(|i| bucket(t + i * 60_000, i >= 10, 1000, &[("x", 1.0), ("y", 2.0)])).collect();
+        v[3].lvl1 = 49;
+        v[4].lvl0 = 49;
+        let before = sums(&v);
+        let c = coarsen(v);
+        // экран сменился на 10-й минуте, окно 15 мин кончилось на 15-й → 3 куска
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].t1 - c[0].t0, 10 * 60_000);
+        assert!(!c[0].scr && c[1].scr && c[2].scr);
+        let after = sums(&c);
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1, after.1);
+        assert!((before.3 - after.3).abs() < 1e-6);
+        assert_eq!(before.5, after.5);
+        assert_eq!(before.9, after.9);
+        assert_eq!(c[0].procs.len(), 2);
+    }
+
+    /// Настоящий день с телефона: ZHOR_DAY=путь/к/ДАТА.jsonl cargo test real_day -- --nocapture
+    #[test]
+    fn real_day() {
+        let Ok(p) = std::env::var("ZHOR_DAY") else { return };
+        let t = std::time::Instant::now();
+        let v = read_buckets(std::path::Path::new(&p));
+        let read_fine = t.elapsed();
+        let before = sums(&v);
+        let n = v.len();
+        let c = coarsen(v);
+        let after = sums(&c);
+        let text: String = c.iter().map(|b| serde_json::to_string(b).unwrap() + "\n").collect();
+        let tmp = std::env::temp_dir().join("zhor-coarse-test.jsonl");
+        std::fs::write(&tmp, &text).unwrap();
+        let t = std::time::Instant::now();
+        let c2 = read_buckets(&tmp);
+        let read_coarse = t.elapsed();
+        println!("корзин {n} → {}; файл {} МБ; чтение минутных {read_fine:?}, сжатых {read_coarse:?}", c.len(), text.len() / 1_000_000);
+        println!("до    {before:?}\nпосле {after:?}");
+        assert_eq!(c2.len(), c.len());
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1, after.1);
+        assert_eq!(before.4, after.4);
+        assert_eq!(before.5, after.5);
+        assert_eq!(before.8, after.8);
+        assert_eq!(before.9, after.9);
+        assert!((before.2 - after.2).abs() < 1e-3 * before.2.max(1.0));
+        assert!((before.3 - after.3).abs() < 1e-3 * before.3.max(1.0));
+        assert!((before.6 - after.6).abs() < 1e-3 * before.6.max(1.0));
+        assert!((before.7 - after.7).abs() < 1e-3 * before.7.max(1.0));
     }
 }

@@ -89,7 +89,15 @@ private fun HeroCard(r: Report) {
             AnimatedNumber(t.measuredMah, { Fmt.mah(it) }, MaterialTheme.typography.displayMedium)
             Text(" мА·ч", Modifier.padding(bottom = 10.dp), style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.weight(1f))
-            if (t.levelStart > 0) {
+            // за длинный период с зарядками расход больше ёмкости — показываем «сколько батарей»,
+            // а не разницу уровня между началом и концом (её портят зарядки посередине)
+            val charges = if (r.fullMah > 0) t.measuredMah / r.fullMah else 0.0
+            if (charges >= 1.0) {
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("≈ ${Fmt.d1(charges)}", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                    Text("полных батарей", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else if (t.levelStart > 0) {
                 Column(horizontalAlignment = Alignment.End) {
                     val d = t.levelStart - t.levelEnd
                     Text(if (d > 0) "−$d %" else if (d < 0) "+${-d} %" else "0 %", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
@@ -113,6 +121,12 @@ private fun HeroCard(r: Report) {
             }
         }
         val full = r.fullMah
+        if (full > 0 && t.measuredMah >= full) {
+            Explain(
+                "Это сумма за ${Fmt.dur(t.spanMs - t.plugMs)} без зарядки, а не ёмкость: батарея вмещает ${Fmt.mah(full)} мА·ч, " +
+                    "телефон израсходовал её примерно ${Fmt.d1(t.measuredMah / full)} раза, подзаряжаясь между ними.",
+            )
+        }
         if (full > 0 && t.measuredAvgMa > 1 && t.plugMs < t.spanMs / 2) {
             Explain("При таком среднем токе полного заряда хватило бы примерно на ${Fmt.dur((full / t.measuredAvgMa * 3_600_000).toLong())}.")
         }

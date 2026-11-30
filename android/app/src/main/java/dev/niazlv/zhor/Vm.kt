@@ -155,6 +155,8 @@ class Vm(app: Application) : AndroidViewModel(app) {
             ready = err == null
             starting = false
             if (ready) {
+                // прошлый отчёт — сразу, пока ядро считает свежий (за неделю это секунды)
+                if (report == null) showCached(range)
                 autostart = withContext(Dispatchers.IO) { core.autostart() }
                 refresh(fresh = true)
                 startUpdates()
@@ -170,11 +172,14 @@ class Vm(app: Application) : AndroidViewModel(app) {
     fun refresh(fresh: Boolean = false) {
         if (!ready || loading || fileMode) return
         loading = true
+        val rng = range
         viewModelScope.launch {
             try {
-                val r = withContext(Dispatchers.IO) { core.report(Span(range), fresh) }
+                val (r, raw) = withContext(Dispatchers.IO) { core.reportWithRaw(Span(rng), fresh) }
+                if (range != rng) return@launch
                 report = r
                 updatedAt = System.currentTimeMillis()
+                withContext(Dispatchers.IO) { runCatching { cacheFile(rng).writeText(raw) } }
                 error = null
                 loadAlerts()
                 loadModes()
@@ -191,7 +196,26 @@ class Vm(app: Application) : AndroidViewModel(app) {
         range = r
         prefs.edit().putString("range", r).apply()
         report = null
-        refresh(fresh = false)
+        viewModelScope.launch {
+            showCached(r)
+            refresh(fresh = false)
+        }
+    }
+
+    private fun cacheFile(range: String) = File(getApplication<Application>().cacheDir, "report-$range.json")
+
+    /** Последний отчёт за этот период из кэша; «обновлено …» покажет его возраст. */
+    private suspend fun showCached(rng: String) {
+        val c = withContext(Dispatchers.IO) {
+            runCatching {
+                val f = cacheFile(rng)
+                if (f.exists()) Report.parse(JSONObject(f.readText())) to f.lastModified() else null
+            }.getOrNull()
+        } ?: return
+        if (range == rng && report == null) {
+            report = c.first
+            updatedAt = c.second
+        }
     }
 
     /** Отчёт для экрана: основной или по отрезку. */

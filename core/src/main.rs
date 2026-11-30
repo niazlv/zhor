@@ -399,6 +399,31 @@ fn main() {
             println!("{:<28} {:>6} каталогов {:>7} мкс CPU", "readdir task/", pids.len(), util::thread_cpu_us() - c0);
             let _ = n;
         }
+        "bench-report" => {
+            // цена длинного отчёта на КОПИИ данных (--dir обязателен: Daemon::new чистит старые файлы)
+            let Some(dir) = arg_val(&args, "--dir") else {
+                eprintln!("нужен --dir КОПИЯ");
+                std::process::exit(2)
+            };
+            let range = arg_val(&args, "--range").unwrap_or_else(|| "all".into());
+            let t = std::time::Instant::now();
+            let d = sampler::Daemon::new(PathBuf::from(dir));
+            println!("Daemon::new        {:>7.0} мс", t.elapsed().as_secs_f64() * 1e3);
+            let q: report::Query = serde_json::from_value(json!({"range": range})).unwrap();
+            let (from, to, _) = report::resolve_range(&d, &q, d.snaps.back());
+            for (name, coarse) in [("минутные", false), ("сжатые (1-й раз)", true), ("сжатые", true)] {
+                let t = std::time::Instant::now();
+                let v = if coarse { d.store.range_coarse(from, to) } else { d.store.range(from, to) };
+                println!("корзины {name:<18} {:>7.0} мс  {} шт.", t.elapsed().as_secs_f64() * 1e3, v.len());
+            }
+            for _ in 0..2 {
+                let t = std::time::Instant::now();
+                let r = report::build(&d, &q, None);
+                let b = t.elapsed();
+                let s = serde_json::to_string(&r).unwrap_or_default();
+                println!("report {range}  build {:>7.0} мс, json {:>7.0} мс, {} КБ, {} мА·ч", b.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3 - b.as_secs_f64() * 1e3, s.len() / 1000, r.totals.measured_mah as i64);
+            }
+        }
         "oneshot" => oneshot(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5)),
         "ws" => {
             // (0.8.4) те же подписи, что ставит демон: перечисление и сверка по эху сна

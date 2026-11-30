@@ -25,6 +25,17 @@ pub struct Query {
     pub uid: Option<u32>,
     #[serde(default)]
     pub max_apps: Option<usize>,
+    /// (0.8.4) история событий Android в отчёте. По умолчанию — только для окна `from`/`to` или `uid`
+    /// (экран отрезка, карточка приложения): сводке по `range` она не нужна, а за неделю это
+    /// распаковка и разбор ~25 МБ hist/*.jsonl.gz на каждый запрос.
+    #[serde(default)]
+    pub history: Option<bool>,
+}
+
+impl Query {
+    pub fn wants_history(&self) -> bool {
+        self.history.unwrap_or(self.range.is_none() || self.uid.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -576,7 +587,9 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
     }
     snaps.sort_by_key(|s| s.t);
     let (from, to, label) = resolve_range(d, q, snaps.last().copied());
-    let mut buckets = d.store.range(from, to);
+    // длинный отчёт («всё время», 48 ч) — закрытые дни сжатыми корзинами: те же суммы, в разы быстрее
+    let mut buckets =
+        if to - from > crate::store::COARSE_FROM_MS { d.store.range_coarse(from, to) } else { d.store.range(from, to) };
     if let Some(ob) = d.open_snapshot() {
         if ob.t1 > from && ob.t0 < to {
             buckets.push(ob);
@@ -615,7 +628,7 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
     let (mut gpu_w, mut gpu_ms) = (0f64, 0f64);
     let mut level_drop_on = 0f64;
     let mut level_drop_off = 0f64;
-    let mut timeline_src: Vec<(Bucket, f64)> = Vec::new();
+    let mut timeline_src: Vec<(&Bucket, f64)> = Vec::new();
     // (0.8) сеть в покое: uid → (принято пакетов, байт, отправлено пакетов, байт)
     let mut net_idle: HashMap<u32, [f64; 4]> = HashMap::new();
     let mut idle_spans: Vec<(i64, f64)> = Vec::new();
@@ -729,7 +742,7 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
                 }
             }
         }
-        timeline_src.push((b.clone(), ov));
+        timeline_src.push((b, ov));
     }
     let tot = &mut rep.totals;
     if cc_ok_ms > 0 && cc_ok_ms * 10 >= unpl_ms * 9 {
@@ -949,7 +962,9 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
     let label = |uid: u32| label_for(uid, pkgs).0;
     rep.timeline = timeline(&timeline_src, 240, &owner, &label, q.uid);
     rep.events = d.events.iter().filter(|e| e.t >= from && e.t <= to).cloned().collect();
-    rep.history = d.hist.lock().ok().and_then(|mut h| crate::history::report(&mut h, from, to, q.uid, &label));
+    if q.wants_history() {
+        rep.history = d.hist.lock().ok().and_then(|mut h| crate::history::report(&mut h, from, to, q.uid, &label));
+    }
     rep.insights = insights(&rep);
     if rep.totals.span_ms == 0 {
         rep.notes.push("За этот интервал записей демона нет (демон не работал). Системные данные — из снимков batterystats.".into());
@@ -1305,7 +1320,7 @@ struct PtAcc {
 /// В каждой точке — замер, модель и топ-3 потребителя (по приложению-хозяину);
 /// с `focus` — ещё CPU этого приложения и его самый затратный процесс.
 fn timeline(
-    src: &[(Bucket, f64)],
+    src: &[(&Bucket, f64)],
     max_points: usize,
     owner: &dyn Fn(u32, &str, Option<u32>) -> u32,
     label: &dyn Fn(u32) -> String,

@@ -58,8 +58,9 @@ class Core(ctx: Context) {
         return t
     }
 
-    fun query(req: JSONObject): JSONObject {
-        val t = queryRaw(req)
+    fun query(req: JSONObject): JSONObject = checked(queryRaw(req))
+
+    private fun checked(t: String): JSONObject {
         if (!t.startsWith("{")) throw IllegalStateException(t)
         val o = JSONObject(t)
         if (o.has("error")) {
@@ -72,9 +73,13 @@ class Core(ctx: Context) {
 
     fun status(): CoreStatus = CoreStatus.parse(query(JSONObject().put("cmd", "status")))
 
-    fun report(span: Span, fresh: Boolean): Report {
+    fun report(span: Span, fresh: Boolean): Report = reportWithRaw(span, fresh).first
+
+    /** Отчёт и его сырой JSON — чтобы положить в кэш и показать сразу при следующем запуске. */
+    fun reportWithRaw(span: Span, fresh: Boolean): Pair<Report, String> {
         val q = span.put(JSONObject().put("cmd", "report").put("fresh", fresh))
-        return Report.parse(query(q))
+        val raw = queryRaw(q)
+        return Report.parse(checked(raw)) to raw
     }
 
     /** Отчёт по одному приложению: его лента (timeline[].app_ma) и история событий Android (ядро 0.4). */
