@@ -1,5 +1,6 @@
 //! Корзины по времени (≈1 мин, однородные по экрану/зарядке), запись на диск, выборка.
 
+use crate::names::Name;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThrRec {
-    pub n: String,
+    pub n: Name,
     /// CPU-время, мс
     pub t: u64,
     /// энергия, мА·с
@@ -18,7 +19,7 @@ pub struct ThrRec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcRec {
     pub uid: u32,
-    pub n: String,
+    pub n: Name,
     #[serde(default, skip_serializing_if = "is_false")]
     pub k: bool,
     pub t: u64,
@@ -227,14 +228,14 @@ pub fn coarsen(src: Vec<Bucket>) -> Vec<Bucket> {
             }
         }
         for p in x.procs {
-            let e = a.procs.entry((p.uid, p.n.clone(), p.h)).or_insert_with(|| {
+            let e = a.procs.entry((p.uid, p.n.to_string(), p.h)).or_insert_with(|| {
                 (ProcRec { uid: p.uid, n: p.n.clone(), k: p.k, h: p.h, ..Default::default() }, HashMap::new())
             });
             e.0.t += p.t;
             e.0.e += p.e;
             e.0.st += p.st;
             for t in p.th {
-                let r = e.1.entry(t.n.clone()).or_insert_with(|| ThrRec { n: t.n, t: 0, e: 0.0 });
+                let r = e.1.entry(t.n.to_string()).or_insert_with(|| ThrRec { n: t.n, t: 0, e: 0.0 });
                 r.t += t.t;
                 r.e += t.e;
             }
@@ -653,7 +654,7 @@ mod coarse_tests {
             freq: vec![vec![1, 2], vec![3]],
             procs: procs
                 .iter()
-                .map(|(n, e)| ProcRec { uid: 1, n: n.to_string(), t: 10, e: *e, th: vec![ThrRec { n: "a".into(), t: 10, e: *e }], ..Default::default() })
+                .map(|(n, e)| ProcRec { uid: 1, n: (*n).into(), t: 10, e: *e, th: vec![ThrRec { n: "a".into(), t: 10, e: *e }], ..Default::default() })
                 .collect(),
             ..Default::default()
         }

@@ -745,7 +745,7 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
         gpu_w += b.gpu.clamp(0.0, 1.0) * b.awake as f64 * ov;
         gpu_ms += b.awake as f64 * ov;
         for p in &b.procs {
-            let a = procs.entry((p.uid, p.n.clone(), p.h)).or_default();
+            let a = procs.entry((p.uid, p.n.to_string(), p.h)).or_default();
             a.uid = p.uid;
             a.host = p.h;
             a.kernel = p.k;
@@ -756,7 +756,7 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
             }
             a.st += p.st as f64 * ov;
             for t in &p.th {
-                let x = a.th.entry(t.n.clone()).or_default();
+                let x = a.th.entry(t.n.to_string()).or_default();
                 x.0 += t.t as f64 * ov;
                 x.1 += t.e * ov;
             }
@@ -1454,7 +1454,7 @@ fn timeline(
             *a.by_uid.entry(o).or_default() += p.e * ov;
             if Some(o) == focus {
                 a.app_e += p.e * ov;
-                *a.app_procs.entry(p.n.clone()).or_default() += p.e * ov;
+                *a.app_procs.entry(p.n.to_string()).or_default() += p.e * ov;
             }
         }
     }

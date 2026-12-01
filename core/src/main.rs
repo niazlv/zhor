@@ -28,6 +28,7 @@ mod modes;
 mod update;
 mod usbport;
 mod snapstore;
+mod names;
 
 use serde_json::json;
 use std::path::PathBuf;
@@ -414,7 +415,8 @@ fn main() {
             let mem = |at: &str| {
                 let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
                 let kb = |k: &str| st.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) / 1024;
-                println!("память {at:<22} {:>5} МБ, пик {:>5} МБ", kb("VmRSS:"), kb("VmHWM:"));
+                let (pn, pb) = names::Name::pool_stats();
+                println!("память {at:<22} {:>5} МБ, пик {:>5} МБ; общих имён {pn} ({} КБ)", kb("VmRSS:"), kb("VmHWM:"), pb / 1024);
             };
             println!("Daemon::new        {:>7.0} мс", t.elapsed().as_secs_f64() * 1e3);
             mem("после Daemon::new");

@@ -140,7 +140,7 @@ impl OffStats {
             a.mas += p.e * ov;
             a.cpu_ms += p.t as f64 * ov;
             a.starts += p.st as f64 * ov;
-            *a.procs.entry(p.n.clone()).or_default() += p.e * ov;
+            *a.procs.entry(p.n.to_string()).or_default() += p.e * ov;
         }
     }
 

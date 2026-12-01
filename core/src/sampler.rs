@@ -705,7 +705,7 @@ fn merge_procs(ob: &mut OpenBucket, cpu: &TickCpu, tick_ms: f64, hosts: &HashMap
         let host = hosts.get(&p.pid).filter(|h| h.0 == p.uid && h.1 != NO_HOST).map(|h| h.1);
         let key = (p.uid, p.name.to_string(), host);
         let e = ob.procs.entry(key).or_insert_with(|| {
-            (ProcRec { uid: p.uid, n: p.name.to_string(), k: p.kernel, h: host, ..Default::default() }, HashMap::new())
+            (ProcRec { uid: p.uid, n: crate::names::Name::new(&p.name), k: p.kernel, h: host, ..Default::default() }, HashMap::new())
         });
         e.0.t += (p.ticks as f64 * tick_ms) as u64;
         e.0.e += p.mas;
@@ -714,7 +714,7 @@ fn merge_procs(ob: &mut OpenBucket, cpu: &TickCpu, tick_ms: f64, hosts: &HashMap
         }
         for t in &p.threads {
             let name = if t.main { "<main>".to_string() } else { t.name.to_string() };
-            let r = e.1.entry(name.clone()).or_insert_with(|| ThrRec { n: name, t: 0, e: 0.0 });
+            let r = e.1.entry(name).or_insert_with_key(|k| ThrRec { n: crate::names::Name::new(k), t: 0, e: 0.0 });
             r.t += (t.ticks as f64 * tick_ms) as u64;
             r.e += t.mas;
         }
