@@ -166,6 +166,11 @@ class Core(ctx: Context) {
 
     // ---- (0.6) сторож, действия, сравнение ----
 
+    /** (0.9) Память под локальную модель: состояние, сеанс, вылеты от нехватки памяти. */
+    fun mem(exits: Boolean = true): MemInfo = MemInfo.parse(query(JSONObject().put("cmd", "mem").put("exits", exits)))
+
+    fun memSet(set: JSONObject): MemInfo = MemInfo.parse(query(JSONObject().put("cmd", "mem").put("set", set).put("exits", true)))
+
     fun alerts(limit: Int = 100): Alerts = Alerts.parse(query(JSONObject().put("cmd", "alerts").put("limit", limit)))
 
     /** Проверочная тревога: ядро шлёт её приложению тем же путём, что и настоящие. → (доставлено, вывод cmd) */

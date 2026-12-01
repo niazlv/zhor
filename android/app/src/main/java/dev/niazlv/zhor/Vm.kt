@@ -87,6 +87,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
     // ---- (0.6) сторож, действия, сравнение ----
     /** Тревоги сторожа; null внутри Ok не бывает, Err(unsupported) — ядро старше 0.6. */
     var alerts by mutableStateOf<Res<Alerts>>(Res.Idle)
+    var mem by mutableStateOf<Res<MemInfo>>(Res.Idle)
     var notifAllowed by mutableStateOf(Notify.allowed(app))
 
     /** Нажали на уведомление: (from, to, uid) — ZhorApp откроет отчёт за период. */
@@ -652,6 +653,34 @@ class Vm(app: Application) : AndroidViewModel(app) {
 
     fun refreshNotifState() {
         notifAllowed = Notify.allowed(getApplication())
+    }
+
+    fun loadMem() {
+        if (fileMode) {
+            mem = Res.Err("Память и модель — в ядре, нужен root.")
+            return
+        }
+        if (!ready) return
+        if (mem !is Res.Ok) mem = Res.Loading
+        viewModelScope.launch {
+            mem = try {
+                Res.Ok(withContext(Dispatchers.IO) { core.mem() })
+            } catch (e: Unsupported) {
+                Res.Err("Эта часть появится с ядром 0.9. Перезапустите приложение — оно обновит ядро.", unsupported = true)
+            } catch (e: Exception) {
+                if (mem is Res.Ok) mem else Res.Err(e.message ?: e.toString())
+            }
+        }
+    }
+
+    fun memSet(set: JSONObject) {
+        viewModelScope.launch {
+            try {
+                mem = Res.Ok(withContext(Dispatchers.IO) { core.memSet(set) })
+            } catch (e: Exception) {
+                toast = "Не сохранилось: ${e.message ?: e}"
+            }
+        }
     }
 
     fun loadAlerts() {

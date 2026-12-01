@@ -91,6 +91,7 @@ fun SettingsScreen(vm: Vm, navi: Navi) {
             item(key = "nav") {
                 Section("Ещё") {
                     NavRow(Icons.Outlined.BatterySaver, "Профили и группы", "экономия, за границей, ночью — что ограничивать") { navi.modes() }
+                    NavRow(Icons.Outlined.Memory, "Память и локальная модель", "сколько держит модель, кто отдал память, кого выбило") { navi.memory() }
                     NavRow(Icons.Outlined.NotificationsActive, "Сторож и «до/после»", "уведомление в момент проблемы, сравнение покоя") { navi.watch() }
                     NavRow(Icons.Outlined.Storage, "Данные и выгрузка", "место на диске, экспорт отчёта, очистка") { navi.data() }
                     NavRow(Icons.AutoMirrored.Outlined.MenuBook, "Как читать", "термины, нормы, что делать") { navi.guide() }

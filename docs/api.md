@@ -383,6 +383,30 @@ CLI: `zhord alerts`, `zhord alert-test`, `zhord watch-check [--days N] [--fast]`
 - Перед просьбой поставить приложение проверяет: SHA-256 из `SHA256SUMS`, имя пакета, `versionName` = версии выпуска
   и сертификат подписи — тот же, что у установленного (Android и сам не поставит поверх APK с другим ключом).
 
+### Память под локальную модель (0.9)
+
+`mem` — состояние; `set` — изменить настройки (`mem.json`), `poke: true` — сразу поискать процесс модели,
+`exits: true` — ещё вылеты из `dumpsys activity exit-info` с `since` (мс, по умолчанию сутки; ядро кэширует 30 с).
+```text
+{"cfg": {"on":true,"llm_procs":["llama-server"],"protect":["com.miui.home",…],"wsf":150,"low_mb":900,"crit_mb":450,
+         "heavy_mb":700,"pause":true,"llm_ctl":"/data/local/devbox/rootfs/run/llm/ctl","kill":true,"need_mb":9000},
+ "now": {"t","total_mb","free_mb","avail_mb","swap_total_mb","swap_used_mb","zram_mb","zram_orig_mb","psi_some","psi_full","wsf"},
+ "llm": {"pid","name","dmabuf_mb","rss_mb","swap_mb","started"} | null,     // dmabuf_mb — закреплённая память модели
+ "session": {"t0","t1","llm","wsf_from","wsf","wsf_fixes","min_avail_mb","max_psi","passes",
+             "pageout":[{"uid","name","mb","n"}],"killed":[{"t","uid","pid","name","adj","mb"}],
+             "prep":{"before","after","target_mb","zram_mb","ms"}?,"exits","exits_protected","end"} | null,
+ "paused": {"t","pkg","uid","app_mb","avail_mb","sent"} | null,             // Жор попросил llmd выгрузить модель
+ "last_free": <ответ mem_free> | null, "sessions": [session…],                // последние 10, новые первыми
+ "protect": ["…"],                                                            // системные + из настроек
+ "exits": [{"t","pkg","proc","user","uid","pid","imp","reason","desc","rss_mb","by":"umms|lmkd|zhor","protected"}],
+ "exits_total", "exits_since"}
+```
+`mem_free` — освободить память: `until_mb` (довести MemAvailable до) или `mb` (освободить ещё), без них — до
+`need_mb`; `kill: false` — только zram. Ответ: `before`/`after` (как `now`), `target_mb`, `reached`, `zram_mb`,
+`pageout`, `killed`, `ms`, `protected`.
+
+Канал llmd: ядро пишет `pause zhor` / `resume zhor` в FIFO `llm_ctl` (без блокировки: нет llmd — нет записи).
+
 ### `storage` (0.3) — считать только по открытию экрана настроек, не опрашивать
 ```json
 {"dir":"/data/adb/zhor","total_bytes":8372358,

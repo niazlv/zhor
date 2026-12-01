@@ -75,6 +75,15 @@ pub fn request(req: &Value, timeout_s: u64) -> std::io::Result<String> {
     Ok(out)
 }
 
+/// (0.9) для потоков, которым удобнее `&Path` и указатель на функцию
+fn log_p(dir: &std::path::Path, msg: &str) {
+    log(&dir.to_path_buf(), msg)
+}
+
+fn stopped() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
 fn log(dir: &PathBuf, msg: &str) {
     let p = dir.join("zhord.log");
     if std::fs::metadata(&p).map(|m| m.len() > 1 << 20).unwrap_or(false) {
@@ -321,6 +330,13 @@ pub fn run_daemon(dir: PathBuf) -> i32 {
         });
     }
 
+    // (0.9) память под локальную модель: свой поток и замок
+    {
+        let d = d.clone();
+        let dir = dir.clone();
+        std::thread::spawn(move || crate::mem::run(dir, d, stopped, log_p));
+    }
+
     // приложение удалили — вернуть ограничения, убрать автозапуск и остановиться
     let mut guard = crate::guard::Guard::new(&dir);
     // раз в сутки напомнить приложению проверить новую версию
@@ -420,6 +436,7 @@ pub fn run_daemon(dir: PathBuf) -> i32 {
     if let Ok(mut g) = d.lock() {
         g.flush();
     }
+    crate::mem::release();
     log(&dir, "остановлен");
     0
 }
@@ -682,7 +699,14 @@ fn handle(conn: UnixStream, d: Arc<Mutex<Daemon>>, dir: PathBuf) {
                     }
                 }
             }
+            "mem" => crate::mem::handle(&raw_req(&line), &dir, log_p).to_string(),
+            "mem_free" => {
+                let r = crate::mem::handle_free(&raw_req(&line));
+                log(&dir, &format!("память: подготовка {} → {} МБ (цель {}), в zram {:.0} МБ, убито {}", r["before"]["avail_mb"], r["after"]["avail_mb"], r["target_mb"], r["zram_mb"].as_f64().unwrap_or(0.0), r["killed"].as_array().map(|a| a.len()).unwrap_or(0)));
+                r.to_string()
+            }
             "revert_all" => {
+                crate::mem::release();
                 let r = crate::compare::revert_all(&dir);
                 log(&dir, &format!("вернуть всё: {} возвращено, {} не вышло", r["reverted"].as_array().map(|a| a.len()).unwrap_or(0), r["failed"].as_array().map(|a| a.len()).unwrap_or(0)));
                 r.to_string()

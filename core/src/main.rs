@@ -29,6 +29,7 @@ mod update;
 mod usbport;
 mod snapstore;
 mod names;
+mod mem;
 
 use serde_json::json;
 use std::path::PathBuf;
@@ -49,6 +50,9 @@ fn usage() -> ! {
          \n  zhord compare [rest | action МС] [--uid N]   сравнение покоя до/после\
          \n  zhord query '<json>'\
          \n  zhord oneshot [секунд]      замер без демона\
+         \n  zhord mem [exits [ЧАСОВ]]    память: модель, давление, сеанс, вылеты от нехватки памяти\
+         \n  zhord mem free [МБ | --until МБ] [--no-kill]   освободить память, не трогая защищённых\
+         \n  zhord mem hold              проверить, не загрузилась ли модель (после llm.sh start)\
          \n  zhord ws                    чьи таймеры и события epoll будят телефон (подписи, как у демона)\
          \n  zhord parse usage|checkin|suspend ФАЙЛ   (отладка разборщиков)\
          \n  zhord history-check [ФАЙЛ]  разбор истории Android (вывод batterystats -c)",
@@ -505,6 +509,51 @@ fn main() {
                 println!("{id:<11} будил {:>7}  активаций {:>8}  {key}", rd(p, "wakeup_count"), rd(p, "active_count"));
             }
             println!("удачных засыпаний с загрузки: {}", util::read_u64("/sys/power/suspend_stats/success").unwrap_or(0));
+        }
+        "mem" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("status");
+            let json_out = args.iter().any(|a| a == "--json");
+            match sub {
+                "free" => {
+                    let until: Option<u64> = arg_val(&args, "--until").and_then(|v| v.parse().ok());
+                    let mb: Option<u64> = args.get(3).filter(|a| !a.starts_with("--")).and_then(|v| v.parse().ok());
+                    let kill = !args.iter().any(|a| a == "--no-kill");
+                    let req = json!({"cmd": "mem_free", "until_mb": until, "mb": mb, "kill": kill});
+                    // демон не запущен — то же самое здесь (root), без сеанса и журнала
+                    let v: serde_json::Value = match server::request(&req, 120) {
+                        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+                        Err(_) => {
+                            let mut cfg = mem::MemCfg::load(&dir);
+                            if !kill {
+                                cfg.kill = false;
+                            }
+                            let n = mem::now();
+                            let target = until.or(mb.map(|m| n.avail_mb + m)).unwrap_or(cfg.need_mb);
+                            mem::free(&cfg, &Default::default(), target, kill)
+                        }
+                    };
+                    if json_out { println!("{v}") } else { print!("{}", mem::render_free(&v)) }
+                }
+                "hold" | "status" | "exits" => {
+                    let hours: i64 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(24);
+                    let req = json!({"cmd": "mem", "poke": sub == "hold", "exits": sub == "exits",
+                                     "since": util::real_ms() - hours * 3_600_000});
+                    match server::request(&req, 60) {
+                        Ok(s) => {
+                            if json_out || sub == "hold" {
+                                if sub != "hold" { print!("{s}") }
+                            } else {
+                                print!("{}", mem::render(&serde_json::from_str(&s).unwrap_or_default()))
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("демон не отвечает: {e}");
+                            std::process::exit(1)
+                        }
+                    }
+                }
+                _ => usage(),
+            }
         }
         "parse" => {
             let (Some(kind), Some(file)) = (args.get(2), args.get(3)) else { usage() };
