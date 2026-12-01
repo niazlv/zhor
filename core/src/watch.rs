@@ -9,7 +9,7 @@ use crate::data::Config;
 use crate::explain;
 use crate::report::label_for;
 use crate::store::Bucket;
-use crate::sys::SysSnap;
+use crate::snapstore::{List, Snaps};
 use crate::util::{self, fmt_dur};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -42,12 +42,20 @@ const NET_SHARE_MIN: f64 = 0.25;
 const NET_SHARE_NEXT: f64 = 0.2;
 
 /// (0.8.3) Что сторожу нужно помимо корзин.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Extra<'a> {
-    /// снимки batterystats по времени — блокировки сна приложений
-    pub snaps: &'a [&'a SysSnap],
+    /// снимки batterystats по времени — блокировки сна приложений (с 0.8.5 — с диска, по требованию)
+    pub snaps: &'a dyn Snaps,
     /// пакеты VPN-служб: их туннель в «кому шли пакеты» не считается — это те же пакеты приложений
     pub vpn: Option<&'a BTreeSet<String>>,
+}
+
+static NO_SNAPS: List<'static> = List(&[]);
+
+impl Default for Extra<'_> {
+    fn default() -> Self {
+        Extra { snaps: &NO_SNAPS, vpn: None }
+    }
 }
 
 pub const APP_PKG: &str = "dev.niazlv.zhor";
@@ -481,19 +489,25 @@ pub struct AppHolds {
     pub top: Vec<(u32, String, u64)>,
 }
 
-pub fn app_holds(snaps: &[&SysSnap], start: i64, now: i64) -> AppHolds {
-    let Some(bi) = snaps.iter().rposition(|s| s.t <= start + HOLD_BASE_SLACK_MS) else {
+pub fn app_holds(snaps: &dyn Snaps, start: i64, now: i64) -> AppHolds {
+    let n = snaps.len();
+    let Some(bi) = (0..n).rposition(|i| snaps.t(i) <= start + HOLD_BASE_SLACK_MS) else {
         return AppHolds::default();
     };
-    let (base, last) = (snaps[bi], snaps[snaps.len() - 1]);
+    // сначала по одним временам: сам снимок (с диска) нужен, только если разность считать
+    let (base_t, last_t) = (snaps.t(bi), snaps.t(n - 1));
     // снимка у начала периода нет — разность была бы не про покой, и свежий снимок этого не исправит
-    if base.t < start - HOLD_BASE_AGE_MS {
+    if base_t < start - HOLD_BASE_AGE_MS {
         return AppHolds::default();
     }
-    let wait = now - last.t > HOLD_FRESH_MS;
-    if last.t <= base.t {
+    let wait = now - last_t > HOLD_FRESH_MS;
+    if last_t <= base_t {
         return AppHolds { wait, top: Vec::new() };
     }
+    let (Some(base), Some(last)) = (snaps.get(bi), snaps.get(n - 1)) else {
+        // не прочитался с диска — как будто снимка нет
+        return AppHolds::default();
+    };
     // Android обнулил статистику (перезагрузка, отключение после полной зарядки) — разность бессмысленна
     if last.checkin.start_clock_ms != base.checkin.start_clock_ms {
         return AppHolds::default();
@@ -782,6 +796,7 @@ pub fn test_alert(now: i64) -> Alert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::SysSnap;
     use crate::store::{ProcRec, WsRec};
 
     fn b(t0: i64, scr: bool, susp_frac: f64, cc_uah: i64) -> Bucket {
@@ -865,24 +880,24 @@ mod tests {
     fn app_holds_takes_longest_tag_per_app() {
         let base = snap(60_000, 1, &[(10_330, JOB, 1_000), (10_330, "Mail:WakeLock", 1_000), (10_500, "*sync*/x", 0)]);
         let last = snap(40 * 60_000, 1, &[(10_330, JOB, 541_000), (10_330, "Mail:WakeLock", 539_000), (10_500, "*sync*/x", 30_000)]);
-        let h = app_holds(&[&base, &last], 0, 41 * 60_000);
+        let h = app_holds(&List(&[&base, &last]), 0, 41 * 60_000);
         assert!(!h.wait);
         // вложенные теги не складываются; меньше минуты — не виновник
         assert_eq!(h.top, vec![(10_330, JOB.to_string(), 540_000)]);
         // последний снимок старый — ждать свежий
-        assert!(app_holds(&[&base, &last], 0, 60 * 60_000).wait);
+        assert!(app_holds(&List(&[&base, &last]), 0, 60 * 60_000).wait);
         // только снимок у начала — ждать; разность ещё пустая
-        let h1 = app_holds(&[&base], 0, 30 * 60_000);
+        let h1 = app_holds(&List(&[&base]), 0, 30 * 60_000);
         assert!(h1.wait && h1.top.is_empty());
         // свой wakelock чуть длиннее задачи — время его, а имя задачи (понятнее)
         let last_w = snap(40 * 60_000, 1, &[(10_330, JOB, 538_000), (10_330, "Mail:WakeLock", 541_000)]);
-        assert_eq!(app_holds(&[&base, &last_w], 0, 41 * 60_000).top, vec![(10_330, JOB.to_string(), 540_000)]);
+        assert_eq!(app_holds(&List(&[&base, &last_w]), 0, 41 * 60_000).top, vec![(10_330, JOB.to_string(), 540_000)]);
         // Android обнулил статистику — ни ждать, ни считать
         let reset = snap(40 * 60_000, 2, &[(10_330, JOB, 5_000)]);
-        let h2 = app_holds(&[&base, &reset], 0, 41 * 60_000);
+        let h2 = app_holds(&List(&[&base, &reset]), 0, 41 * 60_000);
         assert!(!h2.wait && h2.top.is_empty());
         // снимка у начала периода нет (последний перед ним — на 20 мин раньше)
-        let h3 = app_holds(&[&base, &last], 21 * 60_000, 41 * 60_000);
+        let h3 = app_holds(&List(&[&base, &last]), 21 * 60_000, 41 * 60_000);
         assert!(!h3.wait && h3.top.is_empty());
         assert_eq!(wl_tag(JOB), "задача EwsPushJobService");
         assert_eq!(wl_tag("*job*r/#SubscriptionUpdater$UpdateTask#@androidx.work.systemjobscheduler/com.example/x"), "задача SubscriptionUpdater$UpdateTask");
@@ -905,7 +920,7 @@ mod tests {
         let base = snap(30_000, 1, &[(10_330, JOB, 0)]);
         let last = snap(now - 60_000, 1, &[(10_330, JOB, 30 * 60_000)]);
         let mut w = Watch { dir: std::env::temp_dir(), defer: true, ..Watch::scratch() };
-        let a = w.eval_with(&refs(&v), Extra { snaps: &[&base, &last], vpn: None }, &cfg(), Some(5000.0), &pk, now);
+        let a = w.eval_with(&refs(&v), Extra { snaps: &List(&[&base, &last]), vpn: None }, &cfg(), Some(5000.0), &pk, now);
         let ns = a.iter().find(|a| a.rule == "no_sleep").expect("no_sleep");
         assert!(ns.text.contains("не даёт спать com.example.mail: блокировка сна «задача EwsPushJobService» (30 мин 00 с)"), "{}", ns.text);
         assert!(!ns.text.contains("qcom_rx_wakelock"), "{}", ns.text);
@@ -916,7 +931,7 @@ mod tests {
         // почта держала меньше Wi-Fi — назвать обоих
         let last2 = snap(now - 60_000, 1, &[(10_330, JOB, 5 * 60_000)]);
         let mut w2 = Watch::scratch();
-        let a2 = w2.eval_with(&refs(&v), Extra { snaps: &[&base, &last2], vpn: None }, &cfg(), Some(5000.0), &pk, now);
+        let a2 = w2.eval_with(&refs(&v), Extra { snaps: &List(&[&base, &last2]), vpn: None }, &cfg(), Some(5000.0), &pk, now);
         let ns2 = a2.iter().find(|a| a.rule == "no_sleep").expect("no_sleep");
         assert!(ns2.text.contains("«qcom_rx_wakelock» (20 мин 00 с)"), "{}", ns2.text);
         assert!(ns2.text.contains("Из приложений дольше всех держит блокировку сна com.example.mail"), "{}", ns2.text);
@@ -932,25 +947,25 @@ mod tests {
         let mut w = Watch { dir: std::env::temp_dir(), defer: true, ..Watch::scratch() };
         // снимок только у начала — придержать и попросить свежий
         let v = mk_v(40);
-        let a = w.eval_with(&refs(&v), Extra { snaps: &[&base], vpn: None }, &cfg(), Some(5000.0), &pk, 40 * 60_000);
+        let a = w.eval_with(&refs(&v), Extra { snaps: &List(&[&base]), vpn: None }, &cfg(), Some(5000.0), &pk, 40 * 60_000);
         assert!(a.iter().all(|a| a.rule != "no_sleep"));
         assert!(w.take_want_snap());
         // свежий снят — уходит с почтой
         let v = mk_v(45);
         let fresh = snap(41 * 60_000, 1, &[(10_330, JOB, 25 * 60_000)]);
-        let a = w.eval_with(&refs(&v), Extra { snaps: &[&base, &fresh], vpn: None }, &cfg(), Some(5000.0), &pk, 45 * 60_000);
+        let a = w.eval_with(&refs(&v), Extra { snaps: &List(&[&base, &fresh]), vpn: None }, &cfg(), Some(5000.0), &pk, 45 * 60_000);
         let ns = a.iter().find(|a| a.rule == "no_sleep").expect("no_sleep");
         assert!(ns.text.contains("com.example.mail"), "{}", ns.text);
 
         // снимок так и не появился — через HOLD_WAIT_MS уходит без него
         let mut w = Watch { dir: std::env::temp_dir(), defer: true, ..Watch::scratch() };
         let v = mk_v(40);
-        assert!(w.eval_with(&refs(&v), Extra { snaps: &[&base], vpn: None }, &cfg(), Some(5000.0), &pk, 40 * 60_000).iter().all(|a| a.rule != "no_sleep"));
+        assert!(w.eval_with(&refs(&v), Extra { snaps: &List(&[&base]), vpn: None }, &cfg(), Some(5000.0), &pk, 40 * 60_000).iter().all(|a| a.rule != "no_sleep"));
         let v = mk_v(45);
-        assert!(w.eval_with(&refs(&v), Extra { snaps: &[&base], vpn: None }, &cfg(), Some(5000.0), &pk, 45 * 60_000).iter().all(|a| a.rule != "no_sleep"));
+        assert!(w.eval_with(&refs(&v), Extra { snaps: &List(&[&base]), vpn: None }, &cfg(), Some(5000.0), &pk, 45 * 60_000).iter().all(|a| a.rule != "no_sleep"));
         let n = 40 + HOLD_WAIT_MS / 60_000;
         let v = mk_v(n);
-        let a = w.eval_with(&refs(&v), Extra { snaps: &[&base], vpn: None }, &cfg(), Some(5000.0), &pk, n * 60_000);
+        let a = w.eval_with(&refs(&v), Extra { snaps: &List(&[&base]), vpn: None }, &cfg(), Some(5000.0), &pk, n * 60_000);
         assert!(a.iter().any(|a| a.rule == "no_sleep"));
     }
 
@@ -979,7 +994,7 @@ mod tests {
         let q = vec![nr(10_439, 175), nr(10_399, 62), nr(10_358, 225), nr(1051, 13)];
         let v = mk_v(vec![q.clone(), q.clone(), q.clone(), q]);
         let mut w = Watch::scratch();
-        let a = w.eval_with(&refs(&v), Extra { snaps: &[], vpn: Some(&vpn) }, &cfg(), Some(5000.0), &pk, 40 * 60_000);
+        let a = w.eval_with(&refs(&v), Extra { snaps: &List(&[]), vpn: Some(&vpn) }, &cfg(), Some(5000.0), &pk, 40 * 60_000);
         let wk = a.iter().find(|a| a.rule == "wakeups").expect("wakeups");
         assert!(wk.text.contains("Больше всех входящих пакетов получило com.example.chat: 70 % (~1050 в час"), "{}", wk.text);
         assert!(wk.text.contains("Следом — com.example.bank: 25 %."), "{}", wk.text);
@@ -992,7 +1007,7 @@ mod tests {
         let flat: Vec<NetRec> = (0..6).map(|k| nr(10_400 + k, 50)).collect();
         let v = mk_v(vec![flat.clone(), flat.clone(), flat.clone(), flat]);
         let mut w = Watch::scratch();
-        let a = w.eval_with(&refs(&v), Extra { snaps: &[], vpn: Some(&vpn) }, &cfg(), Some(5000.0), &pk, 40 * 60_000);
+        let a = w.eval_with(&refs(&v), Extra { snaps: &List(&[]), vpn: Some(&vpn) }, &cfg(), Some(5000.0), &pk, 40 * 60_000);
         let wk = a.iter().find(|a| a.rule == "wakeups").expect("wakeups");
         assert!(!wk.text.contains("Больше всех входящих пакетов"), "{}", wk.text);
         assert_eq!(wk.uid, None);

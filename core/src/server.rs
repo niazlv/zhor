@@ -514,7 +514,7 @@ fn handle(conn: UnixStream, d: Arc<Mutex<Daemon>>, dir: PathBuf) {
             }
             "report" | "report_text" => {
                 if req.q.fresh {
-                    let stale = d.lock().unwrap().snaps.back().map(|s| util::real_ms() - s.t > 60_000).unwrap_or(true);
+                    let stale = d.lock().unwrap().snaps.last().map(|s| util::real_ms() - s.t > 60_000).unwrap_or(true);
                     if stale && !SNAP_RUNNING.swap(true, Ordering::SeqCst) {
                         let s = take_snap(&d, &dir, true);
                         d.lock().unwrap().add_snap(s);

@@ -27,6 +27,7 @@ mod guard;
 mod modes;
 mod update;
 mod usbport;
+mod snapstore;
 
 use serde_json::json;
 use std::path::PathBuf;
@@ -255,6 +256,7 @@ fn main() {
                 }
                 last = now;
                 let sn: Vec<&sys::SysSnap> = snaps.iter().take_while(|s| s.t <= now).collect();
+                let sn = snapstore::List(&sn);
                 let x = watch::Extra { snaps: &sn, vpn: Some(&vpn) };
                 for a in w.eval_with(&refs[..=i], x, &cfg, cap, &pkgs, now) {
                     println!("\n{} [{}] {}\n  {}", report::fmt_time(now), a.level, a.title, a.text);
@@ -407,14 +409,71 @@ fn main() {
             };
             let range = arg_val(&args, "--range").unwrap_or_else(|| "all".into());
             let t = std::time::Instant::now();
-            let d = sampler::Daemon::new(PathBuf::from(dir));
+            let d = sampler::Daemon::new(PathBuf::from(&dir));
+            // память процесса: сейчас и пик (VmRSS / VmHWM)
+            let mem = |at: &str| {
+                let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                let kb = |k: &str| st.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) / 1024;
+                println!("память {at:<22} {:>5} МБ, пик {:>5} МБ", kb("VmRSS:"), kb("VmHWM:"));
+            };
             println!("Daemon::new        {:>7.0} мс", t.elapsed().as_secs_f64() * 1e3);
+            mem("после Daemon::new");
             let q: report::Query = serde_json::from_value(json!({"range": range})).unwrap();
-            let (from, to, _) = report::resolve_range(&d, &q, d.snaps.back());
+            let (from, to, _) = report::resolve_range(&d, &q, d.snaps.last());
             for (name, coarse) in [("минутные", false), ("сжатые (1-й раз)", true), ("сжатые", true)] {
                 let t = std::time::Instant::now();
                 let v = if coarse { d.store.range_coarse(from, to) } else { d.store.range(from, to) };
                 println!("корзины {name:<18} {:>7.0} мс  {} шт.", t.elapsed().as_secs_f64() * 1e3, v.len());
+            }
+            if args.iter().any(|a| a == "--check") {
+                // (0.8.5) старый выбор снимков (все в памяти) против нового (индекс + чтение с диска)
+                let all: Vec<sys::SysSnap> = std::fs::read_to_string(PathBuf::from(&dir).join("snaps.jsonl"))
+                    .map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+                    .unwrap_or_default();
+                let full: Vec<&sys::SysSnap> = all.iter().collect();
+                let (lo, hi) = (full.iter().map(|s| s.t).min().unwrap_or(0), util::real_ms());
+                let mut win = Vec::new();
+                for i in 0..400i64 {
+                    // окна от 10 мин до 3 сут, начала по всей записи и чуть раньше неё
+                    let len = 600_000 + (i * 7_919_000) % (3 * 86_400_000);
+                    let from = lo - 3_600_000 + (i * 104_729_000) % (hi - lo + 3_600_000).max(1);
+                    win.push((from, (from + len).min(hi)));
+                }
+                for h in [1, 3, 6, 12, 24, 48, 72] {
+                    win.push((hi - h * 3_600_000, hi));
+                }
+                let t = std::time::Instant::now();
+                let (n, bad) = report::check_pick(&d, &all, &win);
+                println!("сверка отчёта: окон {n}, расхождений {bad} ({:.0} мс)", t.elapsed().as_secs_f64() * 1e3);
+                let (mut hn, mut hbad, mut hfull) = (0, 0, 0);
+                // периоды со случайным началом и начинающиеся у самих снимков (там база есть — считается разность)
+                let mut per: Vec<(i64, i64)> = (0..300i64).map(|k| {
+                    let start = lo + (k * 1_234_567_000) % (hi - lo).max(1);
+                    (start, start + (k * 9_876_000) % 86_400_000)
+                }).collect();
+                for (k, s) in full.iter().enumerate() {
+                    let k = k as i64;
+                    per.push((s.t - (k % 5) * 60_000, s.t + 600_000 + (k * 3_331_000) % (12 * 3_600_000)));
+                }
+                for (start, now) in per {
+                    let a = watch::app_holds(&snapstore::List(&full), start, now);
+                    let b = watch::app_holds(&d.snaps, start, now);
+                    hn += 1;
+                    hfull += usize::from(!a.top.is_empty());
+                    if format!("{:?}", (a.wait, &a.top)) != format!("{:?}", (b.wait, &b.top)) {
+                        hbad += 1;
+                    }
+                }
+                println!("сверка сторожа: периодов {hn} (с виновниками {hfull}), расхождений {hbad}");
+                // цена чтения снимка с диска (то, что раньше лежало в памяти)
+                if d.snaps.len() > 1 {
+                    let t = std::time::Instant::now();
+                    let k = 20.min(d.snaps.len() - 1);
+                    for i in 0..k {
+                        let _ = d.snaps.get_uncached(i);
+                    }
+                    println!("снимок с диска: {:.1} мс", t.elapsed().as_secs_f64() * 1e3 / k as f64);
+                }
             }
             for _ in 0..2 {
                 let t = std::time::Instant::now();
@@ -423,6 +482,7 @@ fn main() {
                 let s = serde_json::to_string(&r).unwrap_or_default();
                 println!("report {range}  build {:>7.0} мс, json {:>7.0} мс, {} КБ, {} мА·ч", b.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3 - b.as_secs_f64() * 1e3, s.len() / 1000, r.totals.measured_mah as i64);
             }
+            mem("после отчётов");
         }
         "oneshot" => oneshot(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5)),
         "ws" => {

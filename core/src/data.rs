@@ -238,14 +238,21 @@ pub fn export(d: &Daemon, req: &Value, q: &Query) -> Value {
                 let f = std::fs::File::create(&path)?;
                 let mut gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::default());
                 let buckets = d.store.range(from, to);
-                let snaps: Vec<_> = d.snaps.iter().filter(|s| s.t >= from && s.t <= to).collect();
                 let events: Vec<_> = d.events.iter().filter(|e| e.t >= from && e.t <= to).collect();
                 writeln!(gz, "{}", json!({"type": "meta", "from": from, "to": to, "version": crate::server::VERSION, "profile": d.pp}))?;
                 for b in &buckets {
                     writeln!(gz, "{}", json!({"type": "bucket", "data": b}))?;
                 }
-                for s in &snaps {
-                    writeln!(gz, "{}", json!({"type": "snap", "data": s}))?;
+                // снимки — по одному с диска (каждый ~0,6 МБ, все разом в память не берём)
+                let mut n_snaps = 0usize;
+                for i in 0..d.snaps.len() {
+                    let t = crate::snapstore::Snaps::t(&d.snaps, i);
+                    if t >= from && t <= to {
+                        if let Some(s) = d.snaps.get_uncached(i) {
+                            writeln!(gz, "{}", json!({"type": "snap", "data": &*s}))?;
+                            n_snaps += 1;
+                        }
+                    }
                 }
                 for e in &events {
                     writeln!(gz, "{}", json!({"type": "event", "data": e}))?;
@@ -255,7 +262,7 @@ pub fn export(d: &Daemon, req: &Value, q: &Query) -> Value {
                     writeln!(gz, "{}", json!({"type": "hist", "data": e}))?;
                 }
                 gz.finish()?.flush()?;
-                records = json!({"buckets": buckets.len(), "snaps": snaps.len(), "events": events.len(), "hist": hist.len()});
+                records = json!({"buckets": buckets.len(), "snaps": n_snaps, "events": events.len(), "hist": hist.len()});
             }
             _ => std::fs::write(&path, serde_json::to_string_pretty(&rep).unwrap_or_default())?,
         }

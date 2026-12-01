@@ -3,6 +3,7 @@
 use crate::procfs::{ProcScanner, TickCpu};
 use crate::profile::PowerProfile;
 use crate::store::{Bucket, NetRec, OpenBucket, ProcRec, Store, ThrRec, WsRec};
+use crate::snapstore::{self, SnapStore};
 use crate::sys::{self, SysSnap};
 use crate::sysfs::{self, Battery, BatteryReader, Screen, ScreenReader, SuspendReader, WakeupSources};
 use crate::util;
@@ -62,7 +63,7 @@ pub struct Daemon {
     tick_no: u64,
     pub store: Store,
     pub events: Vec<Event>,
-    pub snaps: VecDeque<SysSnap>,
+    pub snaps: SnapStore,
     pub live: VecDeque<LiveTick>,
     pub pkgs: BTreeMap<u32, Vec<String>>,
     pkgs_at: i64,
@@ -168,7 +169,7 @@ impl Daemon {
             tick_no: 0,
             store,
             events: Vec::new(),
-            snaps: VecDeque::new(),
+            snaps: SnapStore::new(dir.join("snaps.jsonl")),
             live: VecDeque::new(),
             pkgs: BTreeMap::new(),
             pkgs_at: 0,
@@ -199,8 +200,8 @@ impl Daemon {
         d.load_snaps();
         // перезапуск ядра в той же загрузке: снимок с диска моложе 10 мин годится, новый не снимаем.
         // После перезагрузки телефона — снимаем всегда (счётчики «с загрузки» начались заново).
-        d.last_snap_real = d.snaps.back().map(|s| s.t).unwrap_or(0);
-        let same_boot = d.snaps.back().map(|s| {
+        d.last_snap_real = d.snaps.last().map(|s| s.t).unwrap_or(0);
+        let same_boot = d.snaps.last().map(|s| {
             let (now_b, now_r) = (util::boot_ms() as i64, util::real_ms());
             now_b > s.boot_ms as i64 && ((now_b - s.boot_ms as i64) - (now_r - s.t)).abs() < 60_000
         }).unwrap_or(false);
@@ -232,42 +233,17 @@ impl Daemon {
     }
 
     fn load_snaps(&mut self) {
-        let p = self.dir.join("snaps.jsonl");
-        let cut = util::real_ms() - 3 * 86_400_000;
-        let mut kept = Vec::new();
-        if let Ok(f) = std::fs::File::open(&p) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(s) = serde_json::from_str::<SysSnap>(&line) {
-                    if s.t >= cut {
-                        kept.push((line, s));
-                    }
-                }
-            }
-        }
-        // перезаписываем файл без устаревших
-        if let Ok(mut f) = std::fs::File::create(&p) {
-            for (line, _) in &kept {
-                let _ = writeln!(f, "{line}");
-            }
-        }
-        self.snaps = kept.into_iter().map(|(_, s)| s).collect();
+        self.snaps.load(util::real_ms() - snapstore::KEEP_MS);
     }
 
     pub fn add_snap(&mut self, s: SysSnap) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(self.dir.join("snaps.jsonl")) {
-            let _ = writeln!(f, "{}", serde_json::to_string(&s).unwrap_or_default());
-        }
         self.last_snap_real = s.t;
         if !s.checkin.uid_pkgs.is_empty() {
             for (u, p) in &s.checkin.uid_pkgs {
                 self.pkgs.entry(*u).or_insert_with(|| p.clone());
             }
         }
-        self.snaps.push_back(s);
-        let cut = util::real_ms() - 3 * 86_400_000;
-        while self.snaps.front().map(|s| s.t < cut).unwrap_or(false) {
-            self.snaps.pop_front();
-        }
+        self.snaps.push(s, util::real_ms() - snapstore::KEEP_MS);
     }
 
     pub fn refresh_pkgs(&mut self) {
@@ -591,15 +567,11 @@ impl Daemon {
                 }
             }
         }
+        // snaps.jsonl уже переписан (или удалён) — индекс читаем заново
+        self.snaps.load(util::real_ms() - snapstore::KEEP_MS);
         match before {
-            None => {
-                self.snaps.clear();
-                self.events.clear();
-            }
-            Some(b) => {
-                self.snaps.retain(|s| s.t >= b);
-                self.events.retain(|e| e.t >= b);
-            }
+            None => self.events.clear(),
+            Some(b) => self.events.retain(|e| e.t >= b),
         }
         let (wn, wf) = self.watch.prune(before);
         n += wn;
@@ -684,8 +656,7 @@ impl Daemon {
         }
         tail.reverse();
         let cap = self.full_mah.or(self.design_mah);
-        let snaps: Vec<&sys::SysSnap> = self.snaps.iter().collect();
-        let x = crate::watch::Extra { snaps: &snaps, vpn: Some(&self.vpn_pkgs) };
+        let x = crate::watch::Extra { snaps: &self.snaps, vpn: Some(&self.vpn_pkgs) };
         let alerts = self.watch.eval_with(&tail, x, &self.config, cap, &self.pkgs, now);
         // (0.8.3) «Телефон не спит» ждёт свежий снимок — снимет поток снимков в этом же шаге
         if self.watch.take_want_snap() {

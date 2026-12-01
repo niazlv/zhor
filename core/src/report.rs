@@ -3,6 +3,7 @@
 use crate::explain;
 use crate::sampler::{Daemon, Event};
 use crate::store::{Bucket, WsRec};
+use crate::snapstore::{SnapRef, Snaps};
 use crate::sys::{self, SysSnap};
 use crate::util::{self, fmt_bytes, fmt_dur, mas_to_mah};
 use serde::{Deserialize, Serialize};
@@ -580,13 +581,72 @@ pub fn fmt_time(t: i64) -> String {
     format!("{:02}.{:02} {:02}:{:02}", tm.tm_mday, tm.tm_mon + 1, tm.tm_hour, tm.tm_min)
 }
 
-pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
-    let mut snaps: Vec<&SysSnap> = d.snaps.iter().collect();
-    if let Some(s) = extra_snap {
-        snaps.push(s);
+/// Какие снимки нужны `sys_window` (по одним временам, отсортированным): b, a и самый ранний до b.
+/// Тот же выбор, что в sys_window, — на этом подмножестве она выберет те же снимки.
+fn window_pick(ts: &[i64], from: i64, to: i64) -> Vec<usize> {
+    let Some(b) = ts.iter().rposition(|&t| t <= to + 120_000).or(ts.len().checked_sub(1)) else {
+        return Vec::new();
+    };
+    let mut v = vec![b];
+    v.extend(ts.iter().rposition(|&t| t <= from + 120_000 && t < ts[b]));
+    v.extend(ts.iter().position(|&t| t < ts[b]));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Сверка (bench-report --check): выбор снимков по индексу даёт то же, что полный список в памяти.
+/// `all` — все снимки из файла. → (окон проверено, расхождений)
+pub fn check_pick(d: &Daemon, all: &[SysSnap], windows: &[(i64, i64)]) -> (usize, usize) {
+    let mut full: Vec<&SysSnap> = all.iter().collect();
+    full.sort_by_key(|s| s.t);
+    let pkgs = &d.pkgs;
+    let (mut n, mut bad) = (0, 0);
+    for &(from, to) in windows {
+        let old = (
+            serde_json::to_string(&sys_window(&full, from, to).map(|x| x.1)).unwrap_or_default(),
+            serde_json::to_string(&system_work(&full, from, to, 1.0, pkgs)).unwrap_or_default(),
+        );
+        let mut order: Vec<(i64, bool, usize)> = (0..d.snaps.len()).map(|i| (Snaps::t(&d.snaps, i), d.snaps.has_work(i), i)).collect();
+        order.sort_by_key(|x| x.0);
+        let ts: Vec<i64> = order.iter().map(|x| x.0).collect();
+        let wk: Vec<usize> = (0..order.len()).filter(|&k| order[k].1).collect();
+        let wts: Vec<i64> = wk.iter().map(|&k| ts[k]).collect();
+        let mut need = window_pick(&ts, from, to);
+        need.extend(window_pick(&wts, from, to).into_iter().map(|j| wk[j]));
+        need.sort_unstable();
+        need.dedup();
+        let picked: Vec<SnapRef> = need.into_iter().filter_map(|k| d.snaps.get(order[k].2)).collect();
+        let sub: Vec<&SysSnap> = picked.iter().map(|s| &**s).collect();
+        let new = (
+            serde_json::to_string(&sys_window(&sub, from, to).map(|x| x.1)).unwrap_or_default(),
+            serde_json::to_string(&system_work(&sub, from, to, 1.0, pkgs)).unwrap_or_default(),
+        );
+        n += 1;
+        if old != new {
+            bad += 1;
+            eprintln!("расхождение в окне {from}..{to}");
+        }
     }
-    snaps.sort_by_key(|s| s.t);
-    let (from, to, label) = resolve_range(d, q, snaps.last().copied());
+    (n, bad)
+}
+
+pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
+    // (0.8.5) снимки на диске: по временам выбираем нужные 1–3 и читаем только их
+    let mut order: Vec<(i64, bool, Option<usize>)> =
+        (0..d.snaps.len()).map(|i| (Snaps::t(&d.snaps, i), d.snaps.has_work(i), Some(i))).collect();
+    if let Some(s) = extra_snap {
+        order.push((s.t, !s.work.binder_start.is_empty(), None));
+    }
+    order.sort_by_key(|x| x.0);
+    let load = |k: usize| -> Option<SnapRef<'_>> {
+        match order[k].2 {
+            Some(i) => d.snaps.get(i),
+            None => extra_snap.map(SnapRef::Borrowed),
+        }
+    };
+    let latest = order.len().checked_sub(1).and_then(load);
+    let (from, to, label) = resolve_range(d, q, latest.as_deref());
     // длинный отчёт («всё время», 48 ч) — закрытые дни сжатыми корзинами: те же суммы, в разы быстрее
     let mut buckets =
         if to - from > crate::store::COARSE_FROM_MS { d.store.range_coarse(from, to) } else { d.store.range(from, to) };
@@ -795,6 +855,17 @@ pub fn build(d: &Daemon, q: &Query, extra_snap: Option<&SysSnap>) -> Report {
     }
 
     // ---- системный снимок за окно ----
+    // пара для системных данных + пара для «за кого работает system» (из снимков с её разбором):
+    // на объединении sys_window и system_work выберут те же снимки, что и на полном списке
+    let ts: Vec<i64> = order.iter().map(|x| x.0).collect();
+    let wk: Vec<usize> = (0..order.len()).filter(|&k| order[k].1).collect();
+    let wts: Vec<i64> = wk.iter().map(|&k| ts[k]).collect();
+    let mut need = window_pick(&ts, from, to);
+    need.extend(window_pick(&wts, from, to).into_iter().map(|j| wk[j]));
+    need.sort_unstable();
+    need.dedup();
+    let picked: Vec<SnapRef> = need.into_iter().filter_map(load).collect();
+    let snaps: Vec<&SysSnap> = picked.iter().map(|s| &**s).collect();
     let sw = sys_window(&snaps, from, to);
     let delta = sw.as_ref().map(|(d, _)| d);
     if let Some((_, w)) = &sw {
