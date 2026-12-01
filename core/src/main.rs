@@ -418,7 +418,9 @@ fn main() {
             };
             println!("Daemon::new        {:>7.0} мс", t.elapsed().as_secs_f64() * 1e3);
             mem("после Daemon::new");
-            let q: report::Query = serde_json::from_value(json!({"range": range})).unwrap();
+            // --from/--to (мс) — один и тот же интервал у разных сборок, чтобы сравнить отчёты (--dump ФАЙЛ)
+            let num = |k: &str| arg_val(&args, k).and_then(|v| v.parse::<i64>().ok());
+            let q: report::Query = serde_json::from_value(json!({"range": range, "from": num("--from"), "to": num("--to")})).unwrap();
             let (from, to, _) = report::resolve_range(&d, &q, d.snaps.last());
             for (name, coarse) in [("минутные", false), ("сжатые (1-й раз)", true), ("сжатые", true)] {
                 let t = std::time::Instant::now();
@@ -483,6 +485,10 @@ fn main() {
                 println!("report {range}  build {:>7.0} мс, json {:>7.0} мс, {} КБ, {} мА·ч", b.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3 - b.as_secs_f64() * 1e3, s.len() / 1000, r.totals.measured_mah as i64);
             }
             mem("после отчётов");
+            if let Some(f) = arg_val(&args, "--dump") {
+                let r = report::build(&d, &q, None);
+                let _ = std::fs::write(&f, serde_json::to_string_pretty(&r).unwrap_or_default());
+            }
         }
         "oneshot" => oneshot(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5)),
         "ws" => {
