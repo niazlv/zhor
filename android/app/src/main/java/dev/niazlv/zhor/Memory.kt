@@ -70,6 +70,7 @@ data class MemSession(
     val t0: Long, val t1: Long, val llm: MemLlm?, val wsfFrom: Int, val wsf: Int, val wsfFixes: Int,
     val minAvailMb: Long, val maxPsi: Double, val passes: Int, val pageout: List<MemFreed>, val killed: List<MemKilled>,
     val prepBefore: Long?, val prepAfter: Long?, val exits: Int, val exitsProtected: Int, val end: String,
+    val keeps: Int, val keepMb: Long, val minFreeMb: Long,
 ) {
     val pageoutMb get() = pageout.sumOf { it.mb }
 
@@ -82,6 +83,7 @@ data class MemSession(
                 o.optLong("min_avail_mb"), o.optDouble("max_psi", 0.0), o.optInt("passes"), freed(o.optJSONArray("pageout")), killed(o.optJSONArray("killed")),
                 prep?.optLong("before")?.takeIf { prep.has("before") }, prep?.optLong("after")?.takeIf { prep.has("after") },
                 o.optInt("exits"), o.optInt("exits_protected"), o.optString("end"),
+                o.optInt("keeps"), o.optLong("keep_mb"), o.optLong("min_free_mb"),
             )
         }
 
@@ -225,11 +227,12 @@ private fun ModelCard(vm: Vm, m: MemInfo) {
         Legend(listOf(Pal.cpu to "модель ${gb(llm)}", Pal.radio to "zram ${gb(zram)}", Pal.other to "система и приложения ${gb(other)}", Pal.plug to "доступно ${gb(avail)}"))
         Spacer(Modifier.height(6.dp))
         KV("Своп (zram)", "${gb(n.swapUsedMb)} из ${gb(n.swapTotalMb)}", sub = "сжато в ${gb(n.zramMb)} памяти")
-        KV("Водяной знак kswapd", "${n.wsf}" + if (m.session != null && m.wsf > 0) " (Жор держит ${m.wsf})" else "")
+        KV("Совсем свободно (MemFree)", "${n.freeMb} МБ", lvl = if (n.freeMb < 246) Lvl.WARN else Lvl.NONE, sub = "HyperOS начинает убивать ниже ~246 МБ")
         Explain(
             "Модель на NPU держит закреплённую память, которую нельзя вытолкнуть в своп. Остальному телефону остаётся мало, и HyperOS " +
-                "начинает выбивать приложения: ему нужно ≥ 0,24 ГБ совсем свободной памяти, а при высоком давлении он убивает даже то, что на экране. " +
-                "Жор перед загрузкой выталкивает фон в zram (приложения остаются живы), убивает только наименее важное и держит kswapd в тонусе, пока модель загружена.",
+                "начинает выбивать приложения: пока совсем свободной памяти меньше ~0,24 ГБ, он убивает, а при высоком давлении — даже то, что на экране. " +
+                "Жор перед загрузкой выталкивает фон в zram (приложения остаются живы), а пока модель загружена — держит свободными ≥ 0,3 ГБ, " +
+                "сам прося ядро освободить память раз в 100 мс.",
         )
     }
 }
@@ -240,6 +243,7 @@ private fun SessionCard(vm: Vm, s: MemSession, live: Boolean) {
         if (s.prepBefore != null && s.prepAfter != null) KV("Подготовка перед загрузкой", "${gb(s.prepBefore)} → ${gb(s.prepAfter)}", sub = "доступно до и после")
         KV("Вытолкнуто в zram", gb(s.pageoutMb), sub = "${s.pageout.size} ${Fmt.plural(s.pageout.size.toLong(), "процесс", "процесса", "процессов")}, дожимов при давлении: ${s.passes}")
         if (s.killed.isNotEmpty()) KV("Убито Жором", "${s.killed.size}", sub = "только кэш и фон, не защищённые", lvl = Lvl.INFO)
+        if (s.keeps > 0) KV("Держал свободной ≥ 0,3 ГБ", "${s.keeps} ${Fmt.plural(s.keeps.toLong(), "раз", "раза", "раз")}", sub = "попросил у ядра ${gb(s.keepMb)}; меньше всего было ${s.minFreeMb} МБ")
         KV("Меньше всего доступно", gb(s.minAvailMb), lvl = if (s.minAvailMb < 500) Lvl.WARN else Lvl.NONE)
         KV("Давление памяти до", "${Fmt.d0(s.maxPsi)} %")
         if (s.wsf > 0) KV("Водяной знак", "${s.wsfFrom} → ${s.wsf}", sub = "HyperOS сбивал его ${s.wsfFixes} раз — Жор возвращал")

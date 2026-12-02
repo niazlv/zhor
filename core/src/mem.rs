@@ -38,8 +38,16 @@ pub struct MemCfg {
     pub llm_procs: Vec<String>,
     /// защищённые пакеты (во всех пространствах) — вдобавок к системным
     pub protect: Vec<String>,
-    /// watermark_scale_factor, пока модель загружена (0 — не трогать). 150 ≈ kswapd держит свободными 240–470 МБ
+    /// watermark_scale_factor, пока модель загружена (0 — не трогать, по умолчанию). Поднимать вредно: цель UMMS —
+    /// max(high watermark, ~0,24 ГБ) свободной памяти, и с водяным знаком растёт и она (замер 02.12: wsf 150 → цель 465 МБ)
     pub wsf: u32,
+    /// держать совсем свободной (MemFree) не меньше, МБ (0 — не держать, по умолчанию): UMMS убивает, пока MemFree
+    /// ниже max(high watermark, ~0,24 ГБ), а ядро держит свободными только ~150 МБ. Жор раз в 100 мс проверяет и
+    /// догоняет до keep_to_mb глобальным освобождением ядра Xiaomi (/sys/kernel/mi_reclaim/event).
+    /// Опыт 02.12 с Mellum 64k: с хранителем UMMS убивал 17–41 процесс в минуту, без него — 8–9 (вычищенный кэш
+    /// файлов приложения тут же подкачивают обратно), поэтому выключено
+    pub keep_free_mb: u64,
+    pub keep_to_mb: u64,
     /// MemAvailable ниже — дожимать фон в zram, МБ
     pub low_mb: u64,
     /// MemAvailable ниже 5 с подряд при тяжёлом приложении на экране — попросить llmd выгрузить модель, МБ
@@ -50,7 +58,9 @@ pub struct MemCfg {
     pub pause: bool,
     /// канал llmd (FIFO): «pause zhor» / «resume zhor»
     pub llm_ctl: String,
-    /// при подготовке можно убивать фоновые (кэш, службы B, прошлое) незащищённые
+    /// при подготовке можно убивать фоновые (кэш, потом службы B) незащищённые — только если после zram всё ещё
+    /// меньше need_mb. Убивать лишнее вредно: в момент загрузки UMMS всё равно убивает кэш, и если чужого кэша
+    /// не осталось, первыми жертвами становятся защищённые, лежащие в кэше
     pub kill: bool,
     /// сколько MemAvailable нужно перед загрузкой модели (`zhord mem free` без числа), МБ
     pub need_mb: u64,
@@ -62,14 +72,16 @@ impl Default for MemCfg {
             on: true,
             llm_procs: vec!["llama-server".into()],
             protect: DEFAULT_PROTECT.iter().map(|s| s.to_string()).collect(),
-            wsf: 150,
+            wsf: 0,
+            keep_free_mb: 0,
+            keep_to_mb: 480,
             low_mb: 900,
             crit_mb: 450,
             heavy_mb: 700,
             pause: true,
             llm_ctl: "/data/local/devbox/rootfs/run/llm/ctl".into(),
             kill: true,
-            need_mb: 9_000,
+            need_mb: 5_000,
         }
     }
 }
@@ -97,6 +109,10 @@ impl MemCfg {
             self.wsf = self.wsf.clamp(10, 1000);
         }
         self.low_mb = self.low_mb.clamp(200, 8_000);
+        if self.keep_free_mb != 0 {
+            self.keep_free_mb = self.keep_free_mb.clamp(100, 2_000);
+        }
+        self.keep_to_mb = self.keep_to_mb.clamp(self.keep_free_mb + 32, 3_000);
         self.crit_mb = self.crit_mb.clamp(100, 4_000);
         self.heavy_mb = self.heavy_mb.clamp(100, 8_000);
         self.need_mb = self.need_mb.clamp(500, 16_000);
@@ -270,6 +286,24 @@ pub fn top_app(procs: &[Proc]) -> Option<&Proc> {
     procs.iter().filter(|p| p.adj == 0 && !p.isolated()).max_by_key(|p| p.rss_kb + p.swap_kb)
 }
 
+/// Что на экране на самом деле: `topResumedActivity` из `dumpsys activity activities` (~40 мс).
+/// По adj не определить: процессы, привязанные к открытому приложению (службы Google и т. п.), тоже получают adj 0.
+pub fn top_activity() -> Option<(String, u32)> {
+    let t = util::run_cmd("dumpsys", &["activity", "activities"], 5_000)?;
+    parse_top_activity(&t)
+}
+
+fn parse_top_activity(t: &str) -> Option<(String, u32)> {
+    let l = t.lines().find(|l| l.contains("topResumedActivity=") || l.contains("mResumedActivity:"))?;
+    // «… ActivityRecord{204099257 u0 dev.example/.MainActivity t6887}»
+    let rec = l.split("ActivityRecord{").nth(1)?;
+    let mut it = rec.split_whitespace();
+    let _hash = it.next()?;
+    let user: u32 = it.next()?.strip_prefix('u')?.parse().ok()?;
+    let comp = it.next()?;
+    Some((comp.split('/').next()?.to_string(), user))
+}
+
 /// Куски анонимной памяти процесса из /proc/PID/maps: частные, без файла, читаемые и записываемые.
 fn anon_ranges(maps: &str) -> Vec<(u64, u64)> {
     let mut v = Vec::new();
@@ -425,9 +459,31 @@ pub struct Killed {
     pub mb: f64,
 }
 
+/// Кого не трогать, кроме списка из настроек: системные пакеты Жора и его группа «Важное» (пакеты и uid);
+/// VPN-клиенты — не убивать.
+#[derive(Debug, Clone, Default)]
+pub struct Shield {
+    pub pkgs: BTreeSet<String>,
+    pub uids: BTreeSet<u32>,
+    pub no_kill: BTreeSet<String>,
+}
+
+impl Shield {
+    fn from_daemon(g: &crate::sampler::Daemon) -> Self {
+        let keep = g.modes.groups.iter().filter(|x| x.id == crate::modes::KEEP);
+        let mut pkgs = g.protect.pkgs.clone();
+        let mut uids = BTreeSet::new();
+        for k in keep {
+            pkgs.extend(k.packages.iter().cloned());
+            uids.extend(k.members.iter().copied());
+        }
+        Shield { pkgs, uids, no_kill: g.protect.vpn.clone() }
+    }
+}
+
 /// Пакеты, которые сейчас трогать нельзя: системные Жора + из настроек + приложение на экране.
-fn protected_set(cfg: &MemCfg, sys: &BTreeSet<String>, procs: &[Proc]) -> BTreeSet<String> {
-    let mut s: BTreeSet<String> = sys.clone();
+fn protected_set(cfg: &MemCfg, sh: &Shield, procs: &[Proc]) -> BTreeSet<String> {
+    let mut s: BTreeSet<String> = sh.pkgs.clone();
     s.extend(cfg.protect.iter().cloned());
     s.insert(crate::watch::APP_PKG.to_string());
     if let Some(t) = top_app(procs) {
@@ -436,18 +492,18 @@ fn protected_set(cfg: &MemCfg, sys: &BTreeSet<String>, procs: &[Proc]) -> BTreeS
     s
 }
 
-fn is_protected(p: &Proc, prot: &BTreeSet<String>) -> bool {
-    prot.contains(&p.pkg) || p.pkg.starts_with("com.android.providers.")
+fn is_protected(p: &Proc, prot: &BTreeSet<String>, uids: &BTreeSet<u32>) -> bool {
+    prot.contains(&p.pkg) || uids.contains(&p.uid) || p.pkg.starts_with("com.android.providers.")
 }
 
 /// Освободить память до цели `target_mb` (MemAvailable), не трогая защищённых.
 /// Сперва — в zram всё фоновое (adj ≥ 300), затем, если разрешено и всё ещё мало, — убить кэш, службы B, прошлое.
-pub fn free(cfg: &MemCfg, sys: &BTreeSet<String>, target_mb: u64, kill: bool) -> Value {
+pub fn free(cfg: &MemCfg, sh: &Shield, target_mb: u64, kill: bool) -> Value {
     let t0 = std::time::Instant::now();
     let before = now();
     let procs = scan();
-    let prot = protected_set(cfg, sys, &procs);
-    let mut cands: Vec<&Proc> = procs.iter().filter(|p| p.adj >= 300 && !is_protected(p, &prot)).collect();
+    let prot = protected_set(cfg, sh, &procs);
+    let mut cands: Vec<&Proc> = procs.iter().filter(|p| p.adj >= 300 && !is_protected(p, &prot, &sh.uids)).collect();
     // сперва наименее важные, внутри — самые крупные
     cands.sort_by_key(|p| (std::cmp::Reverse(p.adj), std::cmp::Reverse(p.anon_kb)));
     let mut paged: Vec<Freed> = Vec::new();
@@ -468,8 +524,13 @@ pub fn free(cfg: &MemCfg, sys: &BTreeSet<String>, target_mb: u64, kill: bool) ->
     }
     let mut killed: Vec<Killed> = Vec::new();
     if kill && cfg.kill && now().avail_mb < target_mb {
-        'tiers: for tier in [900, 800, 700] {
-            let mut k: Vec<&Proc> = procs.iter().filter(|p| p.adj >= tier && !p.isolated() && !is_protected(p, &prot) && !killed.iter().any(|x| x.pid == p.pid)).collect();
+        // кэш, потом службы B; прошлое приложение (700) — то, чем только что пользовались, — не трогаем
+        'tiers: for tier in [900, 800] {
+            let mut k: Vec<&Proc> = procs
+                .iter()
+                .filter(|p| p.adj >= tier && !p.isolated() && !is_protected(p, &prot, &sh.uids) && !sh.no_kill.contains(&p.pkg))
+                .filter(|p| !killed.iter().any(|x| x.pid == p.pid))
+                .collect();
             k.sort_by_key(|p| std::cmp::Reverse(p.rss_kb + p.swap_kb));
             for p in k {
                 if now().avail_mb >= target_mb {
@@ -629,6 +690,16 @@ pub struct Session {
     pub wsf_fixes: u32,
     pub min_avail_mb: u64,
     pub max_psi: f64,
+    /// хранитель свободной памяти: сколько раз догонял, сколько МБ просил у ядра, сколько мс это заняло,
+    /// меньше всего MemFree между проверками
+    #[serde(default)]
+    pub keeps: u32,
+    #[serde(default)]
+    pub keep_mb: u64,
+    #[serde(default)]
+    pub keep_ms: u64,
+    #[serde(default)]
+    pub min_free_mb: u64,
     /// проходы дожима и кого вытолкнули в zram за сеанс
     pub passes: u32,
     pub pageout: Vec<Freed>,
@@ -671,7 +742,7 @@ pub struct Paused {
 pub struct MemState {
     pub cfg: MemCfg,
     pub dir: PathBuf,
-    pub sys_protect: BTreeSet<String>,
+    pub shield: Shield,
     pub session: Option<Session>,
     pub paused: Option<Paused>,
     pub last_free: Option<Value>,
@@ -685,6 +756,8 @@ pub struct MemState {
     last_pass: i64,
     crit_since: i64,
     gone_since: i64,
+    /// когда последний раз спрашивали Android, что на экране (на паузе — не чаще раза в 3 с)
+    top_at: i64,
 }
 
 static MEM: OnceLock<Arc<Mutex<MemState>>> = OnceLock::new();
@@ -782,9 +855,9 @@ pub fn run(dir: PathBuf, d: Arc<Mutex<crate::sampler::Daemon>>, stop: fn() -> bo
         // системные защищённые пакеты (роли, клавиатура, SystemUI…) — из ядра, раз в 10 мин
         if t - prot_at > 600_000 {
             if let Ok(g) = d.try_lock() {
-                let p = g.protect.pkgs.clone();
+                let sh = Shield::from_daemon(&g);
                 drop(g);
-                st.lock().unwrap().sys_protect = p;
+                st.lock().unwrap().shield = sh;
                 prot_at = t;
             }
         }
@@ -837,7 +910,7 @@ fn sleep_poll(st: &Arc<Mutex<MemState>>, ms: u64, stop: fn() -> bool) {
 fn start_session(st: &Arc<Mutex<MemState>>, dir: &Path, pid: u32, cfg: &MemCfg, log: fn(&Path, &str)) {
     let info = llm_info(pid);
     let n = now();
-    let mut s = Session { t0: util::real_ms(), llm: info.clone(), wsf_from: n.wsf, wsf: cfg.wsf, min_avail_mb: n.avail_mb, max_psi: n.psi_some, ..Default::default() };
+    let mut s = Session { t0: util::real_ms(), llm: info.clone(), wsf_from: n.wsf, wsf: cfg.wsf, min_avail_mb: n.avail_mb, max_psi: n.psi_some, min_free_mb: n.free_mb, ..Default::default() };
     if cfg.wsf > 0 && n.wsf != cfg.wsf && write_wsf(cfg.wsf) {
         s.wsf_fixes = 0;
     }
@@ -855,7 +928,70 @@ fn start_session(st: &Arc<Mutex<MemState>>, dir: &Path, pid: u32, cfg: &MemCfg, 
     m.session = Some(s);
     m.now = n.clone();
     drop(m);
+    if cfg.keep_free_mb > 0 {
+        let st = st.clone();
+        std::thread::spawn(move || keeper(st, pid));
+    }
     log(dir, &format!("память: модель {} (pid {pid}) загружена, держит {:.0} МБ; свободно {} МБ, водяной знак {} → {}", info.name, info.dmabuf_mb, n.avail_mb, n.wsf, cfg.wsf));
+}
+
+/// Хранитель свободной памяти: пока идёт этот сеанс, раз в 100 мс держит MemFree ≥ keep_free_mb.
+fn keeper(st: Arc<Mutex<MemState>>, pid: u32) {
+    const EV: &str = "/sys/kernel/mi_reclaim/event";
+    let has_mi = std::path::Path::new(EV).exists();
+    let mut idle_until = 0u64;
+    // ядро Жора живёт в фоновом cpuset с nice 10; хранителю нужно успевать — обычный приоритет, все ядра
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        let tid = libc::gettid();
+        libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, 0);
+        let _ = std::fs::write("/dev/cpuset/foreground/tasks", tid.to_string());
+    }
+    loop {
+        let (lo, hi) = {
+            let m = st.lock().unwrap();
+            match m.session.as_ref() {
+                Some(s) if s.llm.pid == pid => (m.cfg.keep_free_mb, m.cfg.keep_to_mb),
+                _ => return,
+            }
+        };
+        if lo == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let free = memfree_mb();
+        let t = util::mono_ms();
+        let mut got = None;
+        if free < lo && t >= idle_until {
+            let want = hi.saturating_sub(free).max(32);
+            let t0 = std::time::Instant::now();
+            if has_mi {
+                // младшие 4 бита — флаги (1 файлы, 2 анонимная); 0 — всё вместе
+                let _ = std::fs::write(EV, ((want + 15) & !15).to_string());
+            }
+            let after = memfree_mb();
+            if after <= free {
+                // освобождать нечего (или ядро без mi_reclaim) — не крутиться вхолостую
+                idle_until = t + 1_000;
+            }
+            got = Some((want, t0.elapsed().as_millis() as u64));
+        }
+        let mut m = st.lock().unwrap();
+        let Some(s) = m.session.as_mut() else { return };
+        s.min_free_mb = s.min_free_mb.min(free);
+        if let Some((mb, ms)) = got {
+            s.keeps += 1;
+            s.keep_mb += mb;
+            s.keep_ms += ms;
+        }
+    }
+}
+
+fn memfree_mb() -> u64 {
+    util::read_str("/proc/meminfo")
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemFree:").and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())))
+        .unwrap_or(0)
+        / 1024
 }
 
 fn end_session(st: &Arc<Mutex<MemState>>, dir: &Path, why: &str, log: fn(&Path, &str)) {
@@ -867,12 +1003,10 @@ fn end_session(st: &Arc<Mutex<MemState>>, dir: &Path, why: &str, log: fn(&Path, 
         let back = android_wsf();
         write_wsf(back);
     }
-    // вылеты за сеанс
+    // вылеты за сеанс; «защищённые» — список пользователя (системные пакеты в кэше гибнут и без модели)
     let (prot, ours) = {
         let m = st.lock().unwrap();
-        let mut p = m.sys_protect.clone();
-        p.extend(m.cfg.protect.iter().cloned());
-        (p, m.ours.keys().copied().collect::<BTreeSet<u32>>())
+        (m.cfg.protect.iter().cloned().collect::<BTreeSet<String>>(), m.ours.keys().copied().collect::<BTreeSet<u32>>())
     };
     if let Some(t) = util::run_cmd("dumpsys", &["activity", "exit-info"], 20_000) {
         let ex = parse_exits(&t, s.t0, &prot, &ours);
@@ -938,13 +1072,14 @@ fn session_tick(st: &Arc<Mutex<MemState>>, dir: &Path, d: &Arc<Mutex<crate::samp
     let procs = scan();
     let (prot, mut last_po) = {
         let m = st.lock().unwrap();
-        (protected_set(cfg, &m.sys_protect, &procs), m.last_po.clone())
+        (protected_set(cfg, &m.shield, &procs), m.last_po.clone())
     };
+    let keep_uids = st.lock().unwrap().shield.uids.clone();
     if need_pass {
         // дожим: фоновые, кого давно не выталкивали или кто заметно подрос; самые крупные, не больше 8 за проход
         let mut c: Vec<&Proc> = procs
             .iter()
-            .filter(|p| p.adj >= 300 && !is_protected(p, &prot) && p.anon_kb >= 8_192)
+            .filter(|p| p.adj >= 300 && !is_protected(p, &prot, &keep_uids) && p.anon_kb >= 8_192)
             .filter(|p| last_po.get(&p.pid).map(|&(at, anon)| t - at >= 120_000 || p.anon_kb > anon + 20_480).unwrap_or(true))
             .collect();
         c.sort_by_key(|p| (std::cmp::Reverse(p.adj >= 900), std::cmp::Reverse(p.anon_kb)));
@@ -978,14 +1113,15 @@ fn maybe_pause(st: &Arc<Mutex<MemState>>, dir: &Path, d: &Arc<Mutex<crate::sampl
     if st.lock().unwrap().paused.is_some() {
         return;
     }
-    let Some(top) = top_app(procs) else { return };
+    let Some((pkg, user)) = top_activity() else { return };
     // своё приложение пользователя из списка защищённых (Termux с claude-local и т. п.) — модель ему и нужна
-    let user_prot: BTreeSet<&str> = cfg.protect.iter().map(|s| s.as_str()).collect();
-    if user_prot.contains(top.pkg.as_str()) || top.pkg == crate::watch::APP_PKG {
+    if cfg.protect.iter().any(|p| p == &pkg) || pkg == crate::watch::APP_PKG {
         return;
     }
+    let mine: Vec<&Proc> = procs.iter().filter(|p| p.pkg == pkg && p.uid / 100_000 == user).collect();
+    let Some(top) = mine.iter().max_by_key(|p| p.rss_kb + p.swap_kb).copied() else { return };
     // память приложения: все его процессы
-    let app_kb: u64 = procs.iter().filter(|p| p.uid == top.uid).map(|p| p.rss_kb + p.swap_kb).sum();
+    let app_kb: u64 = mine.iter().map(|p| p.rss_kb + p.swap_kb).sum();
     let app_mb = app_kb as f64 / MB;
     if app_mb < cfg.heavy_mb as f64 {
         return;
@@ -1038,10 +1174,17 @@ fn paused_tick(st: &Arc<Mutex<MemState>>, dir: &Path, cfg: &MemCfg, log: fn(&Pat
     if t - p.t < 15_000 {
         return;
     }
-    let procs = scan();
-    let still = top_app(&procs).map(|x| x.uid == p.uid).unwrap_or(false);
+    {
+        let mut m = st.lock().unwrap();
+        if t - m.top_at < 3_000 {
+            return;
+        }
+        m.top_at = t;
+    }
+    let top = top_activity();
+    let still = top.as_ref().map(|(pkg, user)| *pkg == p.pkg && *user == p.uid / 100_000).unwrap_or(false);
     // вернулись в своё защищённое (Termux с claude-local) — модель нужна сразу; ушли в другое — подождать 30 с
-    let back_home = top_app(&procs).map(|x| cfg.protect.iter().any(|p| p == &x.pkg)).unwrap_or(false);
+    let back_home = top.as_ref().map(|(pkg, _)| cfg.protect.iter().any(|x| x == pkg)).unwrap_or(false);
     let mut m = st.lock().unwrap();
     if still {
         m.gone_since = 0;
@@ -1069,7 +1212,7 @@ pub fn handle_free(raw: &Value) -> Value {
     let st = state();
     let (cfg, sys) = {
         let m = st.lock().unwrap();
-        (m.cfg.clone(), m.sys_protect.clone())
+        (m.cfg.clone(), m.shield.clone())
     };
     let n = now();
     let target = if let Some(u) = raw["until_mb"].as_u64() {
@@ -1112,7 +1255,7 @@ pub fn handle(raw: &Value, dir: &Path, log: fn(&Path, &str)) -> Value {
     let n = now();
     let (cfg, session, paused, last_free, mut prot, ours) = {
         let m = st.lock().unwrap();
-        (m.cfg.clone(), m.session.clone(), m.paused.clone(), m.last_free.clone(), m.sys_protect.clone(), m.ours.keys().copied().collect::<BTreeSet<u32>>())
+        (m.cfg.clone(), m.session.clone(), m.paused.clone(), m.last_free.clone(), m.shield.pkgs.clone(), m.ours.keys().copied().collect::<BTreeSet<u32>>())
     };
     prot.extend(cfg.protect.iter().cloned());
     let llm = session.as_ref().map(|s| llm_info(s.llm.pid)).or_else(|| find_llm(&cfg.llm_procs).map(llm_info));
@@ -1128,7 +1271,8 @@ pub fn handle(raw: &Value, dir: &Path, log: fn(&Path, &str)) -> Value {
         let ex = match cached {
             Some((_, _, v)) => v,
             None => {
-                let v = util::run_cmd("dumpsys", &["activity", "exit-info"], 20_000).map(|t| parse_exits(&t, since, &prot, &ours)).unwrap_or_default();
+                let user: BTreeSet<String> = cfg.protect.iter().cloned().collect();
+                let v = util::run_cmd("dumpsys", &["activity", "exit-info"], 20_000).map(|t| parse_exits(&t, since, &user, &ours)).unwrap_or_default();
                 st.lock().unwrap().exits_cache = Some((t, since, v.clone()));
                 v
             }
@@ -1170,12 +1314,14 @@ pub fn render(v: &Value) -> String {
     if let Some(ss) = v["session"].as_object() {
         let po: f64 = ss["pageout"].as_array().map(|a| a.iter().filter_map(|x| x["mb"].as_f64()).sum()).unwrap_or(0.0);
         s += &format!(
-            "Сеанс с {}: дожимов {}, в zram {:.0} МБ, водяной знак {} (сбивали {} раз), меньше всего свободно {} МБ, PSI до {:.0} %\n",
+            "Сеанс с {}: дожимов {}, в zram {:.0} МБ, хранитель догонял MemFree {} раз ({} МБ, {} мс, меньше всего {} МБ), меньше всего доступно {} МБ, PSI до {:.0} %\n",
             crate::report::fmt_time(ss["t0"].as_i64().unwrap_or(0)),
             ss["passes"],
             po,
-            ss["wsf"],
-            ss["wsf_fixes"],
+            ss["keeps"],
+            ss["keep_mb"],
+            ss["keep_ms"],
+            ss["min_free_mb"],
             ss["min_avail_mb"],
             ss["max_psi"].as_f64().unwrap_or(0.0)
         );
@@ -1319,6 +1465,13 @@ ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
         // since отсекает старое
         let since = v[1].t;
         assert_eq!(parse_exits(t, since, &prot, &ours).len(), 2);
+    }
+
+    #[test]
+    fn top_activity_line() {
+        let t = "ACTIVITY MANAGER ACTIVITIES\n  Display #0\n    topResumedActivity=ActivityRecord{204099257 u10 com.example.app/.MainActivity t6887}\n";
+        assert_eq!(parse_top_activity(t), Some(("com.example.app".to_string(), 10)));
+        assert_eq!(parse_top_activity("nothing"), None);
     }
 
     #[test]
