@@ -8,16 +8,15 @@
 //! - `free`: «освободи N МБ, не трогая защищённых» — сперва выталкивает память фоновых приложений в zram
 //!   (`process_madvise(MADV_PAGEOUT)`, приложение живо, при возврате подкачает), и только если всё ещё
 //!   не хватает — убивает наименее важные: кэш (adj ≥ 900), потом службы B (800), потом прошлое (700).
-//! - Пока модель загружена (сеанс): держит водяной знак kswapd (`watermark_scale_factor` переписывает
-//!   system_server на каждом старте активности — Жор возвращает своё), следит за MemAvailable и PSI,
-//!   дожимает фон в zram, а если на экране тяжёлое приложение и памяти критически мало — просит llmd
-//!   выгрузить модель и вернуть её, когда приложение уйдёт.
+//! - Пока модель загружена (сеанс): следит за MemAvailable и PSI, дожимает фон в zram, а если на экране
+//!   тяжёлое приложение и памяти критически мало — пишет «pause zhor» в канал посредника модели (FIFO `llm_ctl`),
+//!   чтобы тот выгрузил модель, и «resume zhor», когда приложение уйдёт.
 //! - `exits`: вылеты приложений из `dumpsys activity exit-info` с причинами UMMS (umms_pressure, umms_selfcheck…)
 //!   и lmkd (LOW_MEMORY) — что выбивалось, пока модель была в памяти.
 //!
-//! Защищены всегда: системные пакеты Жора (роли, клавиатура, SystemUI…), список `protect` из настроек
-//! (рабочий стол, Termux, AyuGram…), приложение на экране и вообще всё, что не приложение (uid < 10000):
-//! процессы devbox, сама модель, демоны.
+//! Защищены всегда: системные пакеты Жора (роли, клавиатура, SystemUI…), его группа «Важное», список `protect`
+//! из настроек, приложение на экране и вообще всё, что не приложение (uid < 10000): демоны, chroot-окружения,
+//! сама модель.
 
 use crate::util;
 use serde::{Deserialize, Serialize};
@@ -56,7 +55,7 @@ pub struct MemCfg {
     pub heavy_mb: u64,
     /// можно просить llmd выгружать модель
     pub pause: bool,
-    /// канал llmd (FIFO): «pause zhor» / «resume zhor»
+    /// канал посредника модели (FIFO): «pause zhor» / «resume zhor»; пусто — не просить
     pub llm_ctl: String,
     /// при подготовке можно убивать фоновые (кэш, потом службы B) незащищённые — только если после zram всё ещё
     /// меньше need_mb. Убивать лишнее вредно: в момент загрузки UMMS всё равно убивает кэш, и если чужого кэша
@@ -79,15 +78,15 @@ impl Default for MemCfg {
             crit_mb: 450,
             heavy_mb: 700,
             pause: true,
-            llm_ctl: "/data/local/devbox/rootfs/run/llm/ctl".into(),
+            llm_ctl: String::new(),
             kill: true,
             need_mb: 5_000,
         }
     }
 }
 
-/// Рабочий стол, SystemUI, Termux (там devbox и claude-local), AyuGram.
-pub const DEFAULT_PROTECT: &[&str] = &["com.miui.home", "com.android.systemui", "com.termux", "org.telegram.messenger.web"];
+/// Рабочий стол и SystemUI; свои приложения — в настройках или в группе «Важное».
+pub const DEFAULT_PROTECT: &[&str] = &["com.miui.home", "com.android.systemui"];
 
 impl MemCfg {
     fn path(dir: &Path) -> PathBuf {
@@ -123,8 +122,8 @@ impl MemCfg {
         if self.llm_procs.is_empty() {
             self.llm_procs.push("llama-server".into());
         }
-        if !self.llm_ctl.starts_with('/') {
-            self.llm_ctl = MemCfg::default().llm_ctl;
+        if !self.llm_ctl.is_empty() && !self.llm_ctl.starts_with('/') {
+            self.llm_ctl.clear();
         }
         self
     }
@@ -240,7 +239,7 @@ fn is_app_uid(uid: u32) -> bool {
     (10_000..20_000).contains(&a) || a >= 90_000
 }
 
-/// Процессы приложений (uid приложений и изолированные). Всё остальное — система, devbox, модель — сюда не попадает
+/// Процессы приложений (uid приложений и изолированные). Всё остальное — система, chroot, модель — сюда не попадает
 /// и поэтому никогда не трогается.
 pub fn scan() -> Vec<Proc> {
     use std::os::unix::fs::MetadataExt;
@@ -734,7 +733,7 @@ pub struct Paused {
     pub uid: u32,
     pub app_mb: f64,
     pub avail_mb: u64,
-    /// llmd принял запрос (канал открылся)
+    /// посредник модели принял запрос (канал открылся)
     pub sent: bool,
 }
 
@@ -801,10 +800,13 @@ fn android_wsf() -> u32 {
     util::run_cmd("getprop", &["vendor.watermark_scale_factor"], 3_000).and_then(|s| s.trim().parse().ok()).unwrap_or(45)
 }
 
-/// Написать в канал llmd без блокировки (нет читателя — llmd не запущен — ошибка, а не зависание).
-/// Канал лежит в tmpfs devbox, смонтированной в глобальном пространстве имён; если ядро запущено в другом
-/// (su приложения), путь виден только через /proc/<pid llmd>/root.
+/// Написать в канал посредника без блокировки (нет читателя — посредник не запущен — ошибка, а не зависание).
+/// Канал может лежать в tmpfs chroot-окружения, смонтированной в глобальном пространстве имён; если ядро запущено
+/// в другом (su приложения), путь виден только через /proc/<pid посредника>/root.
 fn llmd_send(path: &str, line: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
     use std::io::Write;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     let try_path = |p: &str| -> bool {
@@ -822,7 +824,7 @@ fn llmd_send(path: &str, line: &str) -> bool {
     llmd_pid().map(|pid| try_path(&format!("/proc/{pid}/root{path}"))).unwrap_or(false)
 }
 
-/// pid посредника llmd (sh …/llmd.sh).
+/// pid посредника (скрипт …/llmd.sh — как в примере из README).
 fn llmd_pid() -> Option<u32> {
     let rd = std::fs::read_dir("/proc").ok()?;
     for e in rd.flatten() {
@@ -1108,13 +1110,13 @@ fn session_tick(st: &Arc<Mutex<MemState>>, dir: &Path, d: &Arc<Mutex<crate::samp
     }
 }
 
-/// Тяжёлое приложение на экране и памяти критически мало — попросить llmd выгрузить модель.
+/// Тяжёлое приложение на экране и памяти критически мало — попросить посредника выгрузить модель.
 fn maybe_pause(st: &Arc<Mutex<MemState>>, dir: &Path, d: &Arc<Mutex<crate::sampler::Daemon>>, cfg: &MemCfg, procs: &[Proc], _prot: &BTreeSet<String>, n: &Now, log: fn(&Path, &str)) {
-    if st.lock().unwrap().paused.is_some() {
+    if st.lock().unwrap().paused.is_some() || cfg.llm_ctl.is_empty() {
         return;
     }
     let Some((pkg, user)) = top_activity() else { return };
-    // своё приложение пользователя из списка защищённых (Termux с claude-local и т. п.) — модель ему и нужна
+    // своё приложение пользователя из списка защищённых (терминал с клиентом модели и т. п.) — модель ему и нужна
     if cfg.protect.iter().any(|p| p == &pkg) || pkg == crate::watch::APP_PKG {
         return;
     }
@@ -1128,7 +1130,7 @@ fn maybe_pause(st: &Arc<Mutex<MemState>>, dir: &Path, d: &Arc<Mutex<crate::sampl
     }
     let sent = llmd_send(&cfg.llm_ctl, "pause zhor");
     let p = Paused { t: util::real_ms(), pkg: top.pkg.clone(), uid: top.uid, app_mb, avail_mb: n.avail_mb, sent };
-    log(dir, &format!("память: на экране {} ({app_mb:.0} МБ), свободно {} МБ — прошу llmd выгрузить модель{}", top.pkg, n.avail_mb, if sent { "" } else { " — llmd не ответил" }));
+    log(dir, &format!("память: на экране {} ({app_mb:.0} МБ), свободно {} МБ — прошу выгрузить модель{}", top.pkg, n.avail_mb, if sent { "" } else { " — посредник не ответил" }));
     st.lock().unwrap().paused = Some(p.clone());
     // пауза переживает перезапуск ядра: иначе модель так и останется выгруженной
     if let Ok(j) = serde_json::to_string(&p) {
@@ -1183,7 +1185,7 @@ fn paused_tick(st: &Arc<Mutex<MemState>>, dir: &Path, cfg: &MemCfg, log: fn(&Pat
     }
     let top = top_activity();
     let still = top.as_ref().map(|(pkg, user)| *pkg == p.pkg && *user == p.uid / 100_000).unwrap_or(false);
-    // вернулись в своё защищённое (Termux с claude-local) — модель нужна сразу; ушли в другое — подождать 30 с
+    // вернулись в своё защищённое (терминал с клиентом модели) — модель нужна сразу; ушли в другое — подождать 30 с
     let back_home = top.as_ref().map(|(pkg, _)| cfg.protect.iter().any(|x| x == pkg)).unwrap_or(false);
     let mut m = st.lock().unwrap();
     if still {
@@ -1202,7 +1204,7 @@ fn paused_tick(st: &Arc<Mutex<MemState>>, dir: &Path, cfg: &MemCfg, log: fn(&Pat
     drop(m);
     let _ = std::fs::remove_file(dir.join("mem_paused.json"));
     let ok = llmd_send(&cfg.llm_ctl, "resume zhor");
-    log(dir, &format!("память: {} ушло с экрана — прошу llmd вернуть модель{}", p.pkg, if ok { "" } else { " — llmd не ответил" }));
+    log(dir, &format!("память: {} ушло с экрана — прошу вернуть модель{}", p.pkg, if ok { "" } else { " — посредник не ответил" }));
 }
 
 // ───────────────────────────── запросы ─────────────────────────────
@@ -1419,17 +1421,17 @@ mod tests {
     fn exits_umms_lmkd_and_protected() {
         let t = "\
 ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
-  package: org.telegram.messenger.web
-    Historical Process Exit for uid=1010439
+  package: com.example.messenger
+    Historical Process Exit for uid=1010200
         ApplicationExitInfo #0:
-          timestamp=2026-12-01 16:27:05.138 pid=31000 realUid=1010439 packageUid=1010439 definingUid=1010439 user=10
-          process=org.telegram.messenger.web reason=13 (OTHER KILLS BY SYSTEM) subreason=0 (UNKNOWN) status=0
+          timestamp=2026-12-01 16:27:05.138 pid=31000 realUid=1010200 packageUid=1010200 definingUid=1010200 user=10
+          process=com.example.messenger reason=13 (OTHER KILLS BY SYSTEM) subreason=0 (UNKNOWN) status=0
           importance=300 pss=60MB rss=180MB state=empty trace=null
           description=umms_selfcheck
           anrInfo=null
         ApplicationExitInfo #1:
-          timestamp=2026-12-01 16:26:17.619 pid=30990 realUid=1010439 packageUid=1010439 definingUid=1010439 user=10
-          process=org.telegram.messenger.web reason=3 (LOW_MEMORY) subreason=0 (UNKNOWN) status=0
+          timestamp=2026-12-01 16:26:17.619 pid=30990 realUid=1010200 packageUid=1010200 definingUid=1010200 user=10
+          process=com.example.messenger reason=3 (LOW_MEMORY) subreason=0 (UNKNOWN) status=0
           importance=300 pss=0,00 rss=0,00 state=empty trace=null
           description=null
           anrInfo=null
@@ -1448,14 +1450,14 @@ ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
           description=null
           anrInfo=null
 ";
-        let prot: BTreeSet<String> = ["org.telegram.messenger.web".to_string()].into();
+        let prot: BTreeSet<String> = ["com.example.messenger".to_string()].into();
         let ours: BTreeSet<u32> = [777].into();
         let v = parse_exits(t, 0, &prot, &ours);
         assert_eq!(v.len(), 3);
         assert_eq!(v[0].by, "umms");
         assert!(v[0].protected);
         assert_eq!(v[0].user, 10);
-        assert_eq!(v[0].uid, 1_010_439);
+        assert_eq!(v[0].uid, 1_010_200);
         assert_eq!(v[0].imp, 300);
         assert!((v[0].rss_mb - 180.0).abs() < 1e-9);
         assert_eq!(v[1].by, "lmkd");
@@ -1482,9 +1484,9 @@ ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
 
     #[test]
     fn cfg_clamps_and_merges() {
-        let c = MemCfg::default().merged(&json!({"wsf": 5000, "protect": ["com.termux", "bad pkg", "com.termux"], "nope": 1}));
+        let c = MemCfg::default().merged(&json!({"wsf": 5000, "protect": ["com.example.term", "bad pkg", "com.example.term"], "nope": 1}));
         assert_eq!(c.wsf, 1000);
-        assert_eq!(c.protect, vec!["com.termux".to_string()]);
+        assert_eq!(c.protect, vec!["com.example.term".to_string()]);
         let c = MemCfg::default().merged(&json!({"wsf": 0}));
         assert_eq!(c.wsf, 0);
     }

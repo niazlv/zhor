@@ -104,7 +104,7 @@ data class MemExit(
 
 data class MemInfo(
     val now: MemNow, val llm: MemLlm?, val session: MemSession?, val paused: MemPaused?, val sessions: List<MemSession>,
-    val protect: List<String>, val cfgProtect: List<String>, val on: Boolean, val pause: Boolean, val wsf: Int,
+    val protect: List<String>, val cfgProtect: List<String>, val on: Boolean, val pause: Boolean, val wsf: Int, val ctl: String,
     val exits: List<MemExit>?, val exitsSince: Long, val exitsTotal: Int,
 ) {
     companion object {
@@ -118,7 +118,7 @@ data class MemInfo(
                 p?.let { MemPaused(it.optLong("t"), it.optString("pkg"), it.optInt("uid"), it.optDouble("app_mb", 0.0), it.optLong("avail_mb"), it.optBoolean("sent")) },
                 o.optJSONArray("sessions")?.let { a -> (0 until a.length()).mapNotNull { MemSession.parse(a.optJSONObject(it)) } }.orEmpty(),
                 strs(o.optJSONArray("protect")), strs(cfg?.optJSONArray("protect")),
-                cfg?.optBoolean("on", true) ?: true, cfg?.optBoolean("pause", true) ?: true, cfg?.optInt("wsf") ?: 0,
+                cfg?.optBoolean("on", true) ?: true, cfg?.optBoolean("pause", true) ?: true, cfg?.optInt("wsf") ?: 0, cfg?.optString("llm_ctl").orEmpty(),
                 ex?.let { a ->
                     (0 until a.length()).map { a.getJSONObject(it) }.map {
                         MemExit(
@@ -350,12 +350,13 @@ private fun ProtectCard(vm: Vm, m: MemInfo) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             m.cfgProtect.forEach { Pill(vm.labelOfPackage(it), Pal.plug) }
             Pill("приложение на экране", Pal.plug)
-            Pill("devbox и сама модель", Pal.plug)
+            Pill("группа «Важное»", Pal.plug)
+            Pill("демоны и сама модель", Pal.plug)
         }
-        Explain("Ещё ${(m.protect.size - m.cfgProtect.size).coerceAtLeast(0)} системных пакетов (рабочий стол, клавиатура, звонки, SMS, службы Google…) и всё, что не приложение: демоны, devbox, сама модель.")
+        Explain("Ещё ${(m.protect.size - m.cfgProtect.size).coerceAtLeast(0)} системных пакетов и приложений из «Важного» (рабочий стол, клавиатура, звонки, SMS, службы Google…) и всё, что не приложение: демоны, chroot-окружения, сама модель. Чтобы Жор не трогал своё приложение, добавьте его в группу «Важное» (Профили и группы).")
         Spacer(Modifier.height(6.dp))
         SwitchRow("Следить за моделью", "держать водяной знак, дожимать фон в zram, пока модель загружена", m.on) { vm.memSet(JSONObject().put("on", it)) }
-        SwitchRow("Выгружать модель ради тяжёлого приложения", "если оно на экране, а памяти почти нет; вернётся сама", m.pause) { vm.memSet(JSONObject().put("pause", it)) }
+        if (m.ctl.isNotEmpty()) SwitchRow("Выгружать модель ради тяжёлого приложения", "если оно на экране, а памяти почти нет; вернётся сама", m.pause) { vm.memSet(JSONObject().put("pause", it)) }
         Explain("Команды в терминале: zhord mem — состояние, zhord mem exits — вылеты, zhord mem free — освободить память вручную.")
     }
 }

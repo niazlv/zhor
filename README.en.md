@@ -87,6 +87,11 @@ Zhor is rebuilt on what modern kernels and Android actually provide, and answers
 - **Before and after.** Restrict an app's background work or stop it right from its card, then compare idle time
   before and after: current, drain, sleep, wakeups, the app's CPU, alarms and wakelocks. Or just last night vs. tonight.
 - **Now.** Live battery current and who is burning CPU right now.
+- **Memory for a local model.** A model on the NPU (llama.cpp) pins gigabytes that can't be swapped, and HyperOS
+  starts killing apps. `zhord mem free` pushes background apps into zram before loading, leaving protected ones alone;
+  while the model is loaded Zhor watches memory pressure and, for a heavy app on screen, can ask the model's helper
+  to unload it and bring it back later. The Memory screen shows what the model holds, who gave memory back and who
+  got killed (`exit-info`: UMMS, lmkd).
 - **Your data, at hand.** Storage used and record count per day; export the report as JSON, text or raw
   `.jsonl.gz` records in two taps.
 
@@ -188,6 +193,7 @@ adb shell su -c '/data/adb/zhor/bin/zhord report 24h --json'    # what the app s
 adb shell su -c '/data/adb/zhor/bin/zhord oneshot 10'           # no daemon: who is draining right now
 adb shell su -c '/data/adb/zhor/bin/zhord alerts'               # what the watchdog noticed
 adb shell su -c '/data/adb/zhor/bin/zhord compare rest'         # the last two idle periods
+adb shell su -c '/data/adb/zhor/bin/zhord mem exits'            # memory, the model and low-memory kills
 ```
 
 Presets: `since_unplug`, `screen_off`, `charge`, `1h` `3h` `6h` `12h` `24h` `48h`, `all`;
@@ -230,6 +236,9 @@ Only what you tapped yourself, and all of it can be undone:
   (`pm disable-user`) — only for apps in your groups, by your rules (and heavy eaters, if set so). When a profile turns
   off, everything is restored: packages enabled, the chain removed; undo all lifts it too. System apps, the
   keyboard, calls, SMS, Google services, VPN and root apps are never touched.
+- **Memory for the model**: `zhord mem free` pushes background apps' memory into zram (they stay alive) and kills
+  cached apps only on a real shortage; the launcher, SystemUI, "Important", the app on screen and non-app processes
+  are never touched. While the model is loaded Zhor only reads memory and pushes background apps into zram.
 - **Detailed Android history** is only on if you enable it; Android also resets it on reboot.
 - **Uninstalled the app?** Within 10 minutes the core lifts its restrictions, turns detailed history off, removes its
   autostart script and stops. Records stay in `/data/adb/zhor` — delete them in the app before uninstalling, or by hand.
