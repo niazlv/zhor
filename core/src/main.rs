@@ -529,7 +529,7 @@ fn main() {
                             }
                             let n = mem::now();
                             let target = until.or(mb.map(|m| n.avail_mb + m)).unwrap_or(cfg.need_mb);
-                            mem::free(&cfg, &Default::default(), target, kill)
+                            mem::free(&cfg, &mem::Shield::default(), target, kill)
                         }
                     };
                     if json_out { println!("{v}") } else { print!("{}", mem::render_free(&v)) }
