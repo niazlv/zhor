@@ -105,7 +105,7 @@ data class MemExit(
 data class MemInfo(
     val now: MemNow, val llm: MemLlm?, val session: MemSession?, val paused: MemPaused?, val sessions: List<MemSession>,
     val protect: List<String>, val cfgProtect: List<String>, val on: Boolean, val pause: Boolean, val wsf: Int,
-    val exits: List<MemExit>?, val exitsSince: Long,
+    val exits: List<MemExit>?, val exitsSince: Long, val exitsTotal: Int,
 ) {
     companion object {
         fun parse(o: JSONObject): MemInfo {
@@ -127,7 +127,7 @@ data class MemInfo(
                         )
                     }
                 },
-                o.optLong("exits_since"),
+                o.optLong("exits_since"), o.optInt("exits_total", ex?.length() ?: 0),
             )
         }
     }
@@ -201,7 +201,7 @@ private fun ModelCard(vm: Vm, m: MemInfo) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val llmMb = m.llm?.dmabufMb ?: 0.0
-            MetricTile("Модель держит", if (llmMb > 0) Fmt.d1(llmMb / 1024) else "—", Modifier.weight(1f), unit = if (llmMb > 0) "ГБ" else null, sub = "не уходит в своп")
+            MetricTile("Модель", if (llmMb > 0) Fmt.d1(llmMb / 1024) else "—", Modifier.weight(1f), unit = if (llmMb > 0) "ГБ" else null, sub = "закреплённая")
             val availLvl = when {
                 n.availMb < 500 -> Lvl.BAD
                 n.availMb < 1000 -> Lvl.WARN
@@ -213,7 +213,7 @@ private fun ModelCard(vm: Vm, m: MemInfo) {
                 n.psiSome >= 5 -> Lvl.WARN
                 else -> Lvl.GOOD
             }
-            MetricTile("Ждут память", Fmt.d0(n.psiSome), Modifier.weight(1f), unit = "%", sub = "PSI, 10 с", lvl = psiLvl)
+            MetricTile("Давление", Fmt.d0(n.psiSome), Modifier.weight(1f), unit = "%", sub = "ждут память (PSI)", lvl = psiLvl)
         }
         Spacer(Modifier.height(10.dp))
         // куда ушла память: модель, zram, остальное занятое, доступное
@@ -231,8 +231,8 @@ private fun ModelCard(vm: Vm, m: MemInfo) {
         Explain(
             "Модель на NPU держит закреплённую память, которую нельзя вытолкнуть в своп. Остальному телефону остаётся мало, и HyperOS " +
                 "начинает выбивать приложения: пока совсем свободной памяти меньше ~0,24 ГБ, он убивает, а при высоком давлении — даже то, что на экране. " +
-                "Жор перед загрузкой выталкивает фон в zram (приложения остаются живы), а пока модель загружена — держит свободными ≥ 0,3 ГБ, " +
-                "сам прося ядро освободить память раз в 100 мс.",
+                "Жор перед загрузкой выталкивает фон в zram (приложения остаются живы, чужой кэш не убивает — иначе первыми жертвами станут защищённые), " +
+                "пока модель загружена — дожимает фон, а если открыть тяжёлое приложение и памяти почти не останется, выгружает модель до его ухода с экрана.",
         )
     }
 }
@@ -292,7 +292,7 @@ private fun ExitsCard(vm: Vm, m: MemInfo) {
         val umms = ex.count { it.by == "umms" }
         val lmk = ex.count { it.by == "lmkd" }
         val ours = ex.count { it.by == "zhor" }
-        KV("Всего", "${ex.size}", sub = "HyperOS $umms · lmkd $lmk · Жор $ours")
+        KV("Всего", "${maxOf(m.exitsTotal, ex.size)}", sub = "HyperOS $umms · lmkd $lmk · Жор $ours" + if (m.exitsTotal > ex.size) " (из последних ${ex.size})" else "")
         KV("Из защищённых", "$prot", lvl = if (prot > 0) Lvl.BAD else Lvl.GOOD)
         if (ex.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
